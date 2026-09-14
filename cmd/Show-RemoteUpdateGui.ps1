@@ -95,7 +95,7 @@ Import-Module (Join-Path $PSScriptRoot 'WsusOfflineRemote.psm1') -Force
 $cfg        = Get-WouRemoteConfig
 $modulePath = Join-Path $PSScriptRoot 'WsusOfflineRemote.psm1'
 $root       = Get-Root
-$clientDir  = Join-Path $root 'client'
+$clientDir  = Get-ClientDir -Root $root
 $iniPath    = Join-Path $clientDir 'UpdateInstaller.ini'
 $logDir     = Join-Path (Join-Path $root 'log') 'remote'
 

@@ -80,6 +80,17 @@ if /i "%3"=="/exitonerror" set EXIT_ERR=1
 shift /3
 goto V2EvalParams
 
+:ResolveOutputPath
+rem *** Make the target absolute before anything uses it ***
+rem The xcopy below runs after a pushd into the directory holding the exclude
+rem filter - %TEMP% - while the clean-up afterwards runs from this cmd folder.
+rem A relative target therefore names two different directories in one run:
+rem "..\wsus-updates" copied into %TEMP%\.. and cleaned up in cmd\.., silently.
+rem Resolving once, here, while the current directory is still this script's
+rem own, makes every later step agree on where the target is.
+for %%i in (%OUTPUT_PATH%) do set OUTPUT_PATH="%%~fi"
+goto :eof
+
 :CopyFilter
 rem *** Copy USB filter ***
 if exist ..\exclude\ExcludeListUSB-%1.txt (
@@ -116,6 +127,7 @@ if "%INC_WDDEFS%" NEQ "1" (
 goto :eof
 
 :V1CreateFilter
+call :ResolveOutputPath
 rem *** Create USB filter ***
 echo Creating USB filter for %1...
 set USB_FILTER="%TEMP%\ExcludeListUSB-%1.txt"
@@ -134,6 +146,7 @@ call :ExtendFilter
 goto CreateImage
 
 :V2CreateFilter
+call :ResolveOutputPath
 rem *** Create USB filter ***
 echo Creating USB filter for %1 %2...
 set USB_FILTER="%TEMP%\ExcludeListUSB-%1-%2.txt"
@@ -174,6 +187,27 @@ del "%TEMP%\ValidClientFiles.txt"
 echo %DATE% %TIME% - Info: Cleaned up target directory %OUTPUT_PATH%>>%DOWNLOAD_LOGFILE%
 
 :NoCleanup
+rem *** Copy the remote deployment tooling ***
+rem The target is the client tree itself, and on an offline site it is usually
+rem all there is - which is exactly where patching other machines is wanted and
+rem where a repository beside it cannot be assumed. The scripts recognise that
+rem layout themselves (Get-ClientDir in WsusOfflineRemote.psm1), so they only
+rem have to arrive. They are copied after the clean-up above on purpose: that
+rem step deletes every target file whose name is absent from ..\client, which
+rem is all of these.
+echo Copying remote deployment tooling...
+rem OUTPUT_PATH carries its own quotes, so it is used bare here - wrapping it
+rem again produced ""..\target"\cmd\" and failed every copy.
+for %%i in (WsusOfflineRemote.psm1 Invoke-RemoteUpdate.ps1 Show-RemoteUpdateGui.ps1 remote-targets.sample.txt) do (
+  if exist "%~dp0%%i" (
+    copy /Y "%~dp0%%i" %OUTPUT_PATH%\cmd\ >nul
+    if errorlevel 1 (
+      echo Warning: Could not copy %%i to %OUTPUT_PATH%\cmd.
+      echo %DATE% %TIME% - Warning: Could not copy %%i to %OUTPUT_PATH%\cmd>>%DOWNLOAD_LOGFILE%
+    )
+  )
+)
+echo %DATE% %TIME% - Info: Copied remote deployment tooling to %OUTPUT_PATH%\cmd>>%DOWNLOAD_LOGFILE%
 goto EoF
 
 :NoExtensions

@@ -63,6 +63,33 @@ function Get-Root {
     Split-Path -Parent $PSScriptRoot
 }
 
+function Get-ClientDir {
+    <#
+        Answers "where is the payload", for the two layouts that exist in
+        practice:
+
+            <root>\cmd\*.ps1  +  <root>\client\   a full WSUS Offline tree
+            <media>\cmd\*.ps1 where <media> IS    what CopyToTarget.cmd
+            the client tree                       produces
+
+        The second matters because it is usually all that reaches an offline
+        site: the media carries the client tree and nothing else, which is
+        exactly where remote deployment is wanted and where assuming a
+        repository beside it would fail. It is recognised by the client's own
+        scripts sitting beside this module rather than under a client\ folder.
+
+        When neither matches, the repository answer is returned unchanged so
+        that the callers' "client tree not found at ..." message still names
+        the path an operator would expect.
+    #>
+    param([string] $Root = (Get-Root))
+
+    $nested = Join-Path $Root 'client'
+    if (Test-Path -LiteralPath (Join-Path $nested 'cmd\DoUpdate.cmd')) { return $nested }
+    if (Test-Path -LiteralPath (Join-Path $Root   'cmd\DoUpdate.cmd')) { return $Root }
+    return $nested
+}
+
 function Read-IniFile {
     # Mirrors the reader in New-DownloadReport.ps1.
     param([string] $File)
@@ -1307,6 +1334,7 @@ function Stop-WouRun {
 Export-ModuleMember -Function @(
     'Get-WouRemoteConfig'
     'Get-Root'
+    'Get-ClientDir'
     'Read-IniFile'
     'Test-IniFlag'
     'Get-UpdateFlags'

@@ -93,6 +93,15 @@ Dim Const $iso_token_skiphashes         = "skiphashes"
 Dim Const $usb_token_copy               = "copy"
 Dim Const $usb_token_path               = "path"
 Dim Const $usb_token_cleanup            = "cleanup"
+; Default target for "Copy updates for selected products into directory".
+; A sibling of the repository rather than a folder inside it, so that rebuilding
+; or re-cloning the repository never takes the downloaded updates with it. The
+; directory is created on demand, so a first run needs no preparation.
+; Absolute on purpose: CopyToTarget.cmd pushd's into the directory holding its
+; exclude filter - %TEMP% - before the xcopy, and cleans up afterwards from its
+; own cmd folder, so a relative target means two different directories in one
+; run. An absolute path means the same place no matter who is asking.
+Dim Const $usb_default_path             = @ScriptDir & "\..\wsus-updates"
 Dim Const $opts_token_excludesp         = "excludesp"
 Dim Const $opts_token_includedotnet     = "includedotnet"
 Dim Const $opts_token_allowdotnet       = "allowdotnet"
@@ -773,13 +782,20 @@ Dim $result
   EndIf
 
   $result = 0
+  ; Create the target on demand rather than refusing. The default target is a
+  ; sibling of the repository that will not exist on a first run, and a copy
+  ; into a directory that is simply missing is not an error worth stopping for.
+  ; Only a target that cannot be created is.
   If NOT FileExists($strpath) Then
-    If $gergui Then
-      MsgBox(BitOr($MB_TASKMODAL, $MB_ICONWARNING, $MB_OK), "Warnung", "Das Zielverzeichnis """ & $strpath & """ existiert nicht.")
-    Else
-      MsgBox(BitOr($MB_TASKMODAL, $MB_ICONWARNING, $MB_OK), "Warning", "The target directory """ & $strpath & """ does not exist.")
+    DirCreate($strpath)
+    If NOT FileExists($strpath) Then
+      If $gergui Then
+        MsgBox(BitOr($MB_TASKMODAL, $MB_ICONWARNING, $MB_OK), "Warnung", "Das Zielverzeichnis """ & $strpath & """ konnte nicht angelegt werden.")
+      Else
+        MsgBox(BitOr($MB_TASKMODAL, $MB_ICONWARNING, $MB_OK), "Warning", "The target directory """ & $strpath & """ could not be created.")
+      EndIf
+      Return $result
     EndIf
-    Return $result
   EndIf
   If $gergui Then
     WinSetTitle($maindlg, $maindlg, $caption & " - Kopiere Dateien f�r " & $stroptions & "...")
@@ -1165,8 +1181,8 @@ EndIf
 If IniRead($inifilename, $ini_section_misc, $misc_token_skipdownload, $disabled) = $enabled Then
   GUICtrlSetState(-1, $GUI_UNCHECKED + $GUI_DISABLE)
 Else
-  If ( (IniRead($inifilename, $ini_section_usb, $usb_token_copy, $disabled) = $enabled) _
-   AND (IniRead($inifilename, $ini_section_usb, $usb_token_path, "") <> "") ) Then
+  If ( (IniRead($inifilename, $ini_section_usb, $usb_token_copy, $enabled) = $enabled) _
+   AND (IniRead($inifilename, $ini_section_usb, $usb_token_path, $usb_default_path) <> "") ) Then
     GUICtrlSetState(-1, $GUI_CHECKED)
   Else
     GUICtrlSetState(-1, $GUI_UNCHECKED)
@@ -1175,7 +1191,7 @@ EndIf
 
 ;  USB target
 $txtxpos = $txtxpos + $groupwidth / 2
-$usbpath = GUICtrlCreateInput(IniRead($inifilename, $ini_section_usb, $usb_token_path, ""), $txtxpos, $txtypos - 2, 2 * $txtwidth - $txtxoffset - $txtheight, $txtheight)
+$usbpath = GUICtrlCreateInput(IniRead($inifilename, $ini_section_usb, $usb_token_path, $usb_default_path), $txtxpos, $txtypos - 2, 2 * $txtwidth - $txtxoffset - $txtheight, $txtheight)
 ;  USB FSF button - FileSelectFolder
 $txtxpos = $txtxpos + 2 * $txtwidth - $txtxoffset - $txtheight
 $usbfsf = GUICtrlCreateButton("...", $txtxpos, $txtypos - 2, $txtheight, $txtheight)
@@ -1186,7 +1202,7 @@ If $gergui Then
 Else
   $usbclean = GUICtrlCreateCheckbox("Clean up target directory", $txtxpos, $txtypos, 2 * $txtwidth, $txtheight)
 EndIf
-If IniRead($inifilename, $ini_section_usb, $usb_token_cleanup, $disabled) = $enabled Then
+If IniRead($inifilename, $ini_section_usb, $usb_token_cleanup, $enabled) = $enabled Then
   GUICtrlSetState(-1, $GUI_CHECKED)
 Else
   GUICtrlSetState(-1, $GUI_UNCHECKED)

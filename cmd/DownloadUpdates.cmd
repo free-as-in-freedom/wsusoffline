@@ -2313,24 +2313,30 @@ if errorlevel 1 (
 for %%i in (..\client\md\hashes-%1-%2.txt) do if %%~zi==0 del %%i
 if not exist ..\client\md\hashes-%1-%2.txt goto EndDownload
 %SystemRoot%\System32\findstr.exe _[A-Fa-f0-9]*\.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]$ ..\client\md\hashes-%1-%2.txt >"%TEMP%\sha1-%1-%2.txt"
+rem *** The digest is the LAST underscore-delimited part of the file name.   ***
+rem *** Taking the second one assumed exactly one underscore, so every name  ***
+rem *** carrying more - edition_common_<sha1>.wim, fod_common_<sha1>.wim,    ***
+rem *** dotnetservicingcompdb_<kb>.xml_<sha1>.cab - was compared against     ***
+rem *** "common" or the KB number, never matched, and was deleted however    ***
+rem *** correctly it had downloaded. Comparing the tail of the name instead  ***
+rem *** avoids counting underscores at all: a SHA-1 is 40 hex digits, so a   ***
+rem *** good file always ends with an underscore and those 40 digits.        ***
 for /F "usebackq tokens=3,5 delims=," %%i in ("%TEMP%\sha1-%1-%2.txt") do (
-  for /F "tokens=2 delims=_" %%k in ("%%j") do (
-    for /F "tokens=1 delims=." %%l in ("%%k") do (
-      if /i "%%~xj" NEQ ".crt" (
-        if /i "%%~xj" NEQ ".crl" (
-          if /i "%%l" NEQ "%%i" (
-            del "..\client\%1\%2\%%j"
-            ren ..\client\md\hashes-%1-%2.txt hashes-%1-%2.bak
-            %SystemRoot%\System32\findstr.exe /L /I /V "%%j" ..\client\md\hashes-%1-%2.bak >..\client\md\hashes-%1-%2.txt
-            del ..\client\md\hashes-%1-%2.bak
-            echo Warning: Deleted file %%j due to mismatching SHA-1 message digest ^(%%i^).
-            call :Log "Warning: Deleted file %%j due to mismatching SHA-1 message digest (%%i)"
-          )
-        )
+  set "WOU_BASENAME=%%~nj"
+  if /i "%%~xj" NEQ ".crt" (
+    if /i "%%~xj" NEQ ".crl" (
+      if /i "!WOU_BASENAME:~-41!" NEQ "_%%i" (
+        del "..\client\%1\%2\%%j"
+        ren ..\client\md\hashes-%1-%2.txt hashes-%1-%2.bak
+        %SystemRoot%\System32\findstr.exe /L /I /V "%%j" ..\client\md\hashes-%1-%2.bak >..\client\md\hashes-%1-%2.txt
+        del ..\client\md\hashes-%1-%2.bak
+        echo Warning: Deleted file %%j due to mismatching SHA-1 message digest ^(%%i^).
+        call :Log "Warning: Deleted file %%j due to mismatching SHA-1 message digest (%%i)"
       )
     )
   )
 )
+set "WOU_BASENAME="
 del "%TEMP%\sha1-%1-%2.txt"
 goto EndDownload
 

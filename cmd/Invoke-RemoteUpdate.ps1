@@ -136,7 +136,7 @@ $HostWorker = {
 # ------------------------------------------------------------------- main --
 
 $root      = Get-Root
-$clientDir = Join-Path $root 'client'
+$clientDir = Get-ClientDir -Root $root
 $iniPath   = Join-Path $clientDir 'UpdateInstaller.ini'
 $logDir    = Join-Path (Join-Path $root 'log') 'remote'
 $stamp     = Get-Date -Format 'yyyyMMdd-HHmmss'
