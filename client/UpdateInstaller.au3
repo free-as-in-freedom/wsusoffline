@@ -107,6 +107,8 @@ Dim Const $path_rel_w100_19045_x86_sub  = "\w100\glb\19041\windows10.0-kb5015684
 Dim Const $path_rel_w100_19045_x64_sub  = "\w100-x64\glb\19041\windows10.0-kb5015684-x64*.*"
 Dim Const $path_rel_w100_26200_x64      = "\w100-x64\glb\windows11.0-kb5054156-x64*.*"
 Dim Const $path_rel_w100_26200_x64_sub  = "\w100-x64\glb\26100\windows11.0-kb5054156-x64*.*"
+Dim Const $path_rel_w100_26300_x64      = "\w100-x64\glb\windows11.0-kb5121794-x64*.*"
+Dim Const $path_rel_w100_26300_x64_sub  = "\w100-x64\glb\26100\windows11.0-kb5121794-x64*.*"
 Dim Const $path_rel_msi_all             = "\wouallmsi.txt"
 Dim Const $path_rel_msi_selected        = "\Temp\wouselmsi.txt"
 
@@ -293,7 +295,13 @@ Func BuildUpgradeAvailable($basepath, $enforcementmode)
       Switch @OSBuild
 	    Case "26100"
           If (@OSArch <> "X86") Then
-            Return ( (FileExists($basepath & $path_rel_w100_26200_x64)) OR (FileExists($basepath & $path_rel_w100_26200_x64_sub)) )
+            Return ( (FileExists($basepath & $path_rel_w100_26200_x64)) OR (FileExists($basepath & $path_rel_w100_26200_x64_sub)) OR (FileExists($basepath & $path_rel_w100_26300_x64)) OR (FileExists($basepath & $path_rel_w100_26300_x64_sub)) )
+          Else
+            Return 0
+          EndIf
+	    Case "26200"
+          If (@OSArch <> "X86") Then
+            Return ( (FileExists($basepath & $path_rel_w100_26300_x64)) OR (FileExists($basepath & $path_rel_w100_26300_x64_sub)) )
           Else
             Return 0
           EndIf

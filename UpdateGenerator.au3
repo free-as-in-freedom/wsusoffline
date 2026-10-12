@@ -27,10 +27,10 @@ Dim Const $win10_versions               = "17763,20348"
 Dim Const $win10_displayversions        = ","
 Dim Const $win10_displayversions_x64    = "Server 2019,Server 2022"
 Dim Const $win10_defaults               = "Disabled,Disabled"
-Dim Const $win11_vmax                   = 5
-Dim Const $win11_versions               = "22000,22621,22631,26100,26200"
-Dim Const $win11_displayversions        = "21H2,22H2,23H2,24H2,25H2"
-Dim Const $win11_defaults               = "Disabled,Disabled,Disabled,Disabled,Disabled"
+Dim Const $win11_vmax                   = 6
+Dim Const $win11_versions               = "22000,22621,22631,26100,26200,26300"
+Dim Const $win11_displayversions        = "21H2,22H2,23H2,24H2,25H2,26H2"
+Dim Const $win11_defaults               = "Disabled,Disabled,Disabled,Disabled,Disabled,Disabled"
 
 ; Registry constants
 Dim Const $reg_key_hkcu_desktop         = "HKEY_CURRENT_USER\Control Panel\Desktop"
