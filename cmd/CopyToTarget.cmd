@@ -198,7 +198,7 @@ rem is all of these.
 echo Copying remote deployment tooling...
 rem OUTPUT_PATH carries its own quotes, so it is used bare here - wrapping it
 rem again produced ""..\target"\cmd\" and failed every copy.
-for %%i in (WsusOfflineRemote.psm1 Invoke-RemoteUpdate.ps1 Show-RemoteUpdateGui.ps1 remote-targets.sample.txt) do (
+for %%i in (WsusOfflineRemote.psm1 Invoke-RemoteUpdate.ps1 Show-RemoteUpdateGui.ps1 Show-RemoteProgress.ps1 Show-RemoteWebConsole.ps1 RemoteWebConsole.html RemoteWebConsole.cmd remote-targets.sample.txt) do (
   if exist "%~dp0%%i" (
     copy /Y "%~dp0%%i" %OUTPUT_PATH%\cmd\ >nul
     if errorlevel 1 (

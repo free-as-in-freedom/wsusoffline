@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="wou-token" content="__WOU_TOKEN__">
+<title>WSUS Offline Console</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #ffffff; --fg: #1c2230; --muted: #667085; --line: #e2e5eb;
+    --ok: #1a7f37; --warn: #9a6700; --bad: #c62828; --run: #1f6feb; --idle: #8a919c;
+    --soft: #f0f2f5; --sel: #e8f0fe; --btn: #ffffff; --btnfg: #1c2230;
+    --primary: #1f6feb; --primaryfg: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11141a; --card: #1a1e26; --fg: #e6e9ef; --muted: #98a2b3; --line: #2b313c;
+      --ok: #3fb950; --warn: #d29922; --bad: #f85149; --run: #58a6ff; --idle: #8b949e;
+      --soft: #12161d; --sel: #1d2a3f; --btn: #232935; --btnfg: #e6e9ef;
+      --primary: #388bfd; --primaryfg: #ffffff;
+    }
+  }
+  * { box-sizing: border-box; }
+  /* Elements given a display below would otherwise ignore the hidden attribute. */
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1280px; margin: 0 auto; padding: 18px 16px 48px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
+  h3 { font-size: 13px; margin: 16px 0 6px; font-weight: 600; color: var(--muted);
+       text-transform: uppercase; letter-spacing: .04em; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .sub code { font: 12px Consolas, ui-monospace, monospace; }
+  .spacer { flex: 1; }
+  .conn { font-size: 13px; color: var(--muted); }
+  .conn.down { color: var(--bad); font-weight: 600; }
+  .warnings { margin: 8px 0 0; padding: 8px 12px; border-radius: 6px; background: var(--soft);
+              color: var(--warn); font-size: 13px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin-top: 14px; }
+
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+  button { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
+           border: 1px solid var(--line); background: var(--btn); color: var(--btnfg); }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: var(--primaryfg); }
+  button.danger { color: var(--bad); }
+  button.link { border: 0; background: none; color: var(--primary); padding: 0 4px; }
+  .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  label.check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; user-select: none; }
+  .msg { font-size: 13px; color: var(--muted); }
+  .msg.err { color: var(--bad); }
+
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 6px 8px;
+       border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.selected td { background: var(--sel); }
+  td.pick { width: 28px; }
+  .host { font-weight: 600; }
+  .note, .small { color: var(--muted); font-size: 12.5px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+           color: #fff; background: var(--idle); white-space: nowrap; }
+  .b-run { background: var(--run); } .b-ok { background: var(--ok); }
+  .b-warn { background: var(--warn); } .b-bad { background: var(--bad); }
+  .hint { font-size: 12.5px; margin-top: 3px; }
+  .hint.warn { color: var(--warn); } .hint.bad { color: var(--bad); }
+  .fix { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .mono { font: 12px Consolas, ui-monospace, monospace; color: var(--muted);
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+  .bar { height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; max-width: 260px; }
+  .bar i { display: block; height: 100%; width: 30%; background: var(--run); animation: slide 1.6s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  @media (prefers-reduced-motion: reduce) { .bar i { animation: none; width: 100%; opacity: .5; } }
+  .empty { color: var(--muted); padding: 24px 0; text-align: center; }
+
+  .feed { list-style: none; margin: 0; padding: 0; }
+  .feed li { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .feed li:last-child { border-bottom: 0; }
+  .feed .when { color: var(--muted); min-width: 120px; }
+  .feed .what { flex: 1; min-width: 200px; }
+
+  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--fg);
+           padding: 0; width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+  dialog.narrow { width: min(460px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  .dhead { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; background: var(--card); z-index: 1; }
+  .dbody { padding: 12px 16px 16px; }
+  .field { display: block; margin-bottom: 10px; }
+  .field span { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 3px; }
+  .field input { width: 100%; font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line);
+                 background: var(--soft); color: var(--fg); }
+  .dfoot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+  pre.log { background: var(--soft); border-radius: 6px; padding: 8px 10px; margin: 0;
+            font: 12px/1.5 Consolas, ui-monospace, monospace; overflow: auto; max-height: 60vh; white-space: pre; }
+  pre.log .e { color: var(--bad); font-weight: 600; }
+  pre.log .w { color: var(--warn); }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; }
+  table.small td, table.small th { padding: 5px 6px; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>WSUS Offline remote console</h1>
+    <span class="spacer"></span>
+    <span class="conn" id="conn">connecting ...</span>
+  </header>
+  <div class="sub" id="tree"></div>
+  <div class="warnings" id="warnings" hidden></div>
+
+  <section class="card">
+    <div class="toolbar">
+      <button class="primary" id="btnAdd">Add client</button>
+      <span class="sep"></span>
+      <button data-action="Check" title="Is it online, can this console log on, how much space, which Windows">Check</button>
+      <button data-action="Scan" title="List the updates it needs. Installs nothing.">Scan</button>
+      <button data-action="Install" title="Install updates, including build upgrades. Never restarts the client.">Install</button>
+      <button data-action="Cleanup" title="Remove a payload left staged on the client">Clean up</button>
+      <button data-action="Cancel" class="danger" title="Stop queued or running work on the selected clients">Cancel</button>
+      <span class="sep"></span>
+      <button id="btnRemove" class="danger">Remove</button>
+      <label class="check" title="Leave the payload on the client so the next run only copies what changed">
+        <input type="checkbox" id="keep"> Keep payload staged</label>
+      <span class="spacer"></span>
+      <span class="msg" id="msg"></span>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th class="pick"><input type="checkbox" id="pickAll" aria-label="Select all"></th>
+          <th>Client</th><th>Now</th><th>Windows</th><th>Last scan / install</th><th></th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="noClients" hidden>No clients yet. Use <b>Add client</b> to add the first one.</div>
+  </section>
+
+  <section class="card">
+    <h2>Activity</h2>
+    <ul class="feed" id="feed"></ul>
+    <div class="empty" id="noFeed" hidden>Nothing has run from this console yet.</div>
+  </section>
+</main>
+
+<dialog id="dlgEdit" class="narrow">
+  <form method="dialog" id="formEdit">
+    <div class="dhead"><h2 id="editTitle" style="margin:0">Add client</h2></div>
+    <div class="dbody">
+      <label class="field"><span>Host name or IP address</span>
+        <input name="Name" required autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Note (optional)</span>
+        <input name="Note" autocomplete="off"></label>
+      <label class="field"><span>Administrator user (leave empty to use your own account).
+        A bare name means a local account on the client; use DOMAIN\user for a domain account.</span>
+        <input name="UserName" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span id="pwLabel">Password</span>
+        <input name="Password" type="password" autocomplete="new-password"></label>
+      <label class="check" id="clearRow" hidden><input type="checkbox" name="ClearPassword"> Forget the saved password</label>
+      <p class="small">Saved in your Windows profile, encrypted so only your account on this machine can read it.
+        It is never shown again.</p>
+      <div class="msg err" id="editMsg"></div>
+      <div class="dfoot">
+        <button type="button" id="editCancel">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgDetail">
+  <div class="dhead">
+    <h2 id="detTitle" style="margin:0"></h2><span class="spacer"></span>
+    <button id="detClose">Close</button>
+  </div>
+  <div class="dbody" id="detBody"></div>
+</dialog>
+
+<dialog id="dlgLog">
+  <div class="dhead">
+    <h2 id="logTitle" style="margin:0"></h2><span class="spacer"></span>
+    <label class="check"><input type="checkbox" id="logOnlyErr"> Errors and warnings only</label>
+    <button id="logClose">Close</button>
+  </div>
+  <div class="dbody"><pre class="log" id="logText"></pre></div>
+</dialog>
+
+<script>
+const TOKEN = document.querySelector('meta[name="wou-token"]').content;
+const ACTIVE_PHASES = ['Queued', 'Connecting', 'Copying', 'Running', 'Collecting'];
+const OK   = ['Complete', 'Scanned', 'Cleaned', 'Ready'];
+const WARN = ['RebootRequired', 'RecallRequired', 'CompletedWithErrors', 'ScannedWithErrors',
+              'AlreadyRunning', 'Busy', 'Cancelled', 'Timeout'];
+const KIND_LABEL = { Check: 'Check', Scan: 'Scan', Install: 'Install', Cleanup: 'Clean up', Cancel: 'Cancel' };
+const HINTS = {
+  NoAdminShare: 'The client refused this console. Edit it to save an administrator user and password; a workgroup machine also needs LocalAccountTokenFilterPolicy=1.',
+  AuthFailed: 'The saved user name or password was rejected. Edit the client and enter them again.',
+  Unreachable: 'No answer. Check that the client is switched on and on the network.',
+  RebootRequired: 'Restart the client, then run Install again.',
+  RecallRequired: 'Updates went on and more are waiting. Restart the client, then run Install again.',
+  CompletedWithErrors: 'Some updates failed. Open the log to see which.',
+  ScannedWithErrors: 'The scan reported errors. Open the log.',
+  Timeout: 'No result in time. The update may still be running on the client; Check it before trying again.',
+  NoResult: 'The task on the client stopped without a result. Open the log.',
+  AlreadyRunning: 'Another run is already in progress on this client. Wait for it, or Cancel it.',
+  Busy: 'A WSUS Offline task is running on this client right now.',
+  InsufficientSpace: 'Not enough free space on the client for the payload.',
+  CopyFailed: 'Copying the payload failed. Check the network and the free space on the client.',
+  TaskCreateFailed: 'The client refused the scheduled task. The account must be an administrator there.',
+  TaskRunFailed: 'The client refused to start the scheduled task. The account must be an administrator there.',
+  NotAdmin: 'The task on the client did not run with administrative rights.',
+  NoCatalog: 'The payload has no wsus\\wsusscn2.cab. Run a download first.',
+  Unsupported: 'This client\'s Windows version, architecture or language is not in the download.',
+  Failed: 'See the detail below and the log.'
+};
+
+let state = null;
+let selected = new Set();
+let keep = true;
+try { keep = localStorage.getItem('wou-keep') !== '0'; } catch (e) {}
+const $ = id => document.getElementById(id);
+$('keep').checked = keep;
+$('keep').onchange = e => { keep = e.target.checked; try { localStorage.setItem('wou-keep', keep ? '1' : '0'); } catch (err) {} };
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function dur(ms) {
+  if (!(ms >= 0)) return '-';
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  if (h) return h + 'h ' + m + 'm';
+  if (m) return m + 'm ' + (s % 60) + 's';
+  return (s % 60) + 's';
+}
+function ago(iso) {
+  if (!iso || !state) return '';
+  return dur(Date.parse(state.Now) - Date.parse(iso)) + ' ago';
+}
+function when(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' +
+         d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+function tone(status) {
+  if (OK.includes(status)) return 'ok';
+  if (WARN.includes(status)) return 'warn';
+  return 'bad';
+}
+function badge(text, t) { return `<span class="badge b-${t}">${esc(text)}</span>`; }
+function hint(status) {
+  const h = HINTS[status];
+  return h ? `<div class="hint ${tone(status)}">${esc(h)}</div>` : '';
+}
+// A note that comes with a remedy shows it on hover; the details dialog also
+// prints it in full, where the command can be copied.
+function withFix(text, fix) {
+  return fix ? `<span class="fix" title="${esc('How to fix: ' + fix)}">${esc(text)}</span>` : esc(text);
+}
+
+async function api(path, body) {
+  const opts = { headers: { 'X-WOU-Token': TOKEN }, cache: 'no-store' };
+  if (body !== undefined) {
+    opts.method = 'POST';
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const type = r.headers.get('Content-Type') || '';
+  const data = type.includes('json') ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.message) || data || ('HTTP ' + r.status));
+  return data;
+}
+function say(text, isErr) {
+  const m = $('msg');
+  m.textContent = text;
+  m.className = 'msg' + (isErr ? ' err' : '');
+}
+
+// --------------------------------------------------------------- rendering --
+
+function nowCell(c) {
+  const live = c.Live, op = c.Op;
+  const liveActive = live && ACTIVE_PHASES.includes(live.Phase);
+  if (op) {
+    const runKind = op.Kind === 'Scan' || op.Kind === 'Install';
+    let html = badge(op.State === 'Queued' ? 'Queued' : (KIND_LABEL[op.Kind] || op.Kind), 'run');
+    const bits = [];
+    if (runKind && liveActive && op.State === 'Running') {
+      bits.push(live.Phase);
+      if (live.Installed) bits.push(live.Installed + ' installed');
+      if (live.Errors) bits.push(live.Errors + ' error' + (live.Errors > 1 ? 's' : ''));
+    } else if (op.State === 'Running') {
+      bits.push(op.Kind === 'Cancel' ? 'ending the task on the client' : 'working');
+    } else {
+      bits.push('waiting for a free slot');
+    }
+    bits.push(dur(Date.parse(state.Now) - Date.parse(op.Since)));
+    html += ` <span class="small">${esc(bits.join(' \u00b7 '))}</span>`;
+    if (op.State === 'Running') html += '<div class="bar"><i></i></div>';
+    if (runKind && liveActive && live.Tail && live.Tail.length) {
+      const last = live.Tail[live.Tail.length - 1].replace(/^.*? - (Info|Warning|Error): /, '$1: ');
+      html += `<div class="mono" title="${esc(last)}">${esc(last)}</div>`;
+    } else if (runKind && liveActive && live.Detail) {
+      html += `<div class="mono" title="${esc(live.Detail)}">${esc(live.Detail)}</div>`;
+    }
+    return html;
+  }
+  if (liveActive) {
+    // Started from Invoke-RemoteUpdate.ps1 or the desktop console.
+    const stale = Date.parse(state.Now) - Date.parse(live.Updated) > 90000;
+    return badge(live.Phase, stale ? 'warn' : 'run') +
+      ` <span class="small">${esc(live.Mode)} from another window \u00b7 ${dur(Date.parse(state.Now) - Date.parse(live.Started))}` +
+      (stale ? ' \u00b7 no update for ' + dur(Date.parse(state.Now) - Date.parse(live.Updated)) : '') + '</span>';
+  }
+  if (c.Last) {
+    return badge(c.Last.Status, tone(c.Last.Status)) +
+      ` <span class="small">${esc(KIND_LABEL[c.Last.Kind] || c.Last.Kind)} \u00b7 ${esc(ago(c.Last.Finished))}</span>`;
+  }
+  return '<span class="small">Idle</span>';
+}
+
+function windowsCell(c) {
+  const k = c.LastCheck;
+  const lines = [];
+  const ver = (k && k.OsVersion) || c.OsVersion;
+  if (k && k.OsCaption) lines.push(`<div>${esc(k.OsCaption)}</div>`);
+  if (ver) lines.push(`<div class="small">build ${esc(ver)}</div>`);
+  if (k) {
+    const bits = [];
+    if (k.FreeGB != null) bits.push(k.FreeGB + ' GB free');
+    if (k.LastBoot) bits.push('booted ' + ago(k.LastBoot));
+    bits.push('checked ' + ago(k.At));
+    lines.push(`<div class="small">${esc(bits.join(' \u00b7 '))}</div>`);
+    if (k.Status !== 'Ready') lines.push(badge(k.Status, tone(k.Status)) + hint(k.Status));
+    else if (k.Note) lines.push(`<div class="hint warn">${withFix(k.Note, k.Fix)}</div>`);
+  }
+  return lines.join('') || '<span class="small">Not checked yet</span>';
+}
+
+function lastRunCell(c) {
+  const r = c.LastRun;
+  if (!r) return '<span class="small">Never run from this console</span>';
+  const bits = [KIND_LABEL[r.Kind] || r.Kind, when(r.Finished)];
+  if (r.Seconds != null) bits.push('took ' + dur(r.Seconds * 1000));
+  if (r.Errors) bits.push(r.Errors + ' error' + (r.Errors > 1 ? 's' : ''));
+  if (r.ScanSummary) bits.push(r.ScanSummary.Applicable + ' needed, ' + r.ScanSummary.NotInPayload + ' not downloaded');
+  let html = badge(r.Status, tone(r.Status)) + ` <span class="small">${esc(bits.join(' \u00b7 '))}</span>`;
+  if (r.Detail) html += `<div class="small">${esc(r.Detail)}</div>`;
+  html += hint(r.Status);
+  return html;
+}
+
+function render() {
+  const s = state;
+  const t = s.Tree;
+  $('tree').innerHTML = `Payload <code>${esc(t.ClientDir)}</code> (${esc(t.PayloadGB)} GB) \u00b7 options ` +
+    `<code>${esc(t.Flags || '(none)')}</code> \u00b7 ${esc(t.Throttle)} at a time \u00b7 clients saved in <code>${esc(t.Profile)}</code>`;
+  const w = $('warnings');
+  w.hidden = !(t.Warnings && t.Warnings.length);
+  if (!w.hidden) w.innerHTML = t.Warnings.map(esc).join('<br>');
+
+  const names = new Set(s.Clients.map(c => c.Name));
+  selected = new Set([...selected].filter(n => names.has(n)));
+
+  $('noClients').hidden = s.Clients.length > 0;
+  $('rows').innerHTML = s.Clients.map(c => `
+    <tr class="${selected.has(c.Name) ? 'selected' : ''}" data-name="${esc(c.Name)}">
+      <td class="pick"><input type="checkbox" class="pick" ${selected.has(c.Name) ? 'checked' : ''} aria-label="Select ${esc(c.Name)}"></td>
+      <td><div class="host">${esc(c.Name)}</div>
+        ${c.Note ? `<div class="note">${esc(c.Note)}</div>` : ''}
+        <div class="small">${c.UserName ? esc(c.UserName) + (c.HasPassword ? ' \u00b7 password saved' : ' \u00b7 no password') : 'your own account'}</div></td>
+      <td>${nowCell(c)}</td>
+      <td>${windowsCell(c)}</td>
+      <td>${lastRunCell(c)}</td>
+      <td style="white-space:nowrap"><button class="link" data-detail>Details</button><button class="link" data-edit>Edit</button></td>
+    </tr>`).join('');
+  $('pickAll').checked = s.Clients.length > 0 && selected.size === s.Clients.length;
+
+  $('noFeed').hidden = s.Recent.length > 0;
+  $('feed').innerHTML = s.Recent.map(e => `<li>
+      <span class="when">${esc(when(e.Finished))}</span>
+      <span class="what"><b>${esc(e.Name)}</b> ${esc(KIND_LABEL[e.Kind] || e.Kind)} ${badge(e.Status, tone(e.Status))}
+        ${e.Detail ? `<span class="small">${withFix(e.Detail, e.Fix)}</span>` : ''}</span>
+      ${e.LogFile ? `<button class="link" data-log="${esc(e.LogFile)}" data-logname="${esc(e.Name)}">Log</button>` : ''}
+    </li>`).join('');
+  updateButtons();
+}
+
+function updateButtons() {
+  const none = selected.size === 0;
+  document.querySelectorAll('[data-action]').forEach(b => b.disabled = none);
+  $('btnRemove').disabled = none;
+}
+
+async function refresh() {
+  try {
+    state = await api('api/state');
+    render();
+    $('conn').textContent = 'live \u00b7 ' + new Date().toLocaleTimeString();
+    $('conn').className = 'conn';
+    if ($('dlgDetail').open) renderDetail(false);
+  } catch (e) {
+    $('conn').textContent = 'console not responding - is Show-RemoteWebConsole.ps1 still running?';
+    $('conn').className = 'conn down';
+  }
+}
+
+// ----------------------------------------------------------------- actions --
+
+$('rows').addEventListener('click', e => {
+  const tr = e.target.closest('tr'); if (!tr) return;
+  const name = tr.dataset.name;
+  if (e.target.matches('[data-detail]')) return openDetail(name);
+  if (e.target.matches('[data-edit]')) return openEdit(name);
+  if (e.target.matches('button')) return;
+  if (selected.has(name)) selected.delete(name); else selected.add(name);
+  render();
+});
+$('pickAll').onchange = e => {
+  selected = e.target.checked ? new Set(state.Clients.map(c => c.Name)) : new Set();
+  render();
+};
+
+document.querySelectorAll('[data-action]').forEach(b => b.onclick = async () => {
+  const action = b.dataset.action;
+  const names = [...selected];
+  if (action === 'Install' && !confirm(`Install updates on ${names.length} client(s)?\n\n${names.join(', ')}\n\nNo client is restarted.`)) return;
+  if (action === 'Cancel' && !confirm(`Cancel work on ${names.length} client(s)?`)) return;
+  try {
+    const r = await api('api/action', { Action: action, Names: names, KeepPayload: keep });
+    say(r.message);
+  } catch (e) { say(e.message, true); }
+  refresh();
+});
+
+$('btnRemove').onclick = async () => {
+  const names = [...selected];
+  if (!confirm(`Remove ${names.length} client(s) from the list?\n\n${names.join(', ')}\n\nTheir history is kept.`)) return;
+  try { say((await api('api/clients/remove', { Names: names })).message); } catch (e) { say(e.message, true); }
+  selected.clear();
+  refresh();
+};
+
+// -------------------------------------------------------------- add / edit --
+
+let editing = null;
+function openEdit(name) {
+  const c = name ? state.Clients.find(x => x.Name === name) : null;
+  editing = c ? c.Name : null;
+  const f = $('formEdit');
+  f.reset();
+  $('editTitle').textContent = c ? 'Edit ' + c.Name : 'Add client';
+  f.Name.value = c ? c.Name : '';
+  f.Note.value = c ? (c.Note || '') : '';
+  f.UserName.value = c ? (c.UserName || '') : '';
+  $('pwLabel').textContent = c && c.HasPassword ? 'Password (leave empty to keep the saved one)' : 'Password';
+  $('clearRow').hidden = !(c && c.HasPassword);
+  $('editMsg').textContent = '';
+  $('dlgEdit').showModal();
+  f.Name.focus();
+}
+$('btnAdd').onclick = () => openEdit(null);
+$('editCancel').onclick = () => $('dlgEdit').close();
+$('formEdit').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    const r = await api('api/clients/save', {
+      OriginalName: editing, Name: f.Name.value, Note: f.Note.value, UserName: f.UserName.value,
+      Password: f.Password.value, ClearPassword: f.ClearPassword.checked
+    });
+    f.Password.value = '';
+    $('dlgEdit').close();
+    say(r.message);
+    refresh();
+  } catch (err) { $('editMsg').textContent = err.message; }
+});
+
+// ----------------------------------------------------------------- details --
+
+let detailName = null, detailHistory = null, detailFetched = 0;
+async function openDetail(name) {
+  detailName = name; detailHistory = null;
+  $('detTitle').textContent = name;
+  $('detBody').innerHTML = '<div class="empty">Loading ...</div>';
+  $('dlgDetail').showModal();
+  renderDetail(true);
+}
+async function renderDetail(force) {
+  const c = state.Clients.find(x => x.Name === detailName);
+  if (!c) { $('detBody').innerHTML = '<div class="empty">This client was removed.</div>'; return; }
+  // History only changes when something finishes, so it is fetched sparingly.
+  if (force || !detailHistory || Date.now() - detailFetched > 10000) {
+    try {
+      detailHistory = (await api('api/history?name=' + encodeURIComponent(c.Name))).Entries || [];
+      detailFetched = Date.now();
+    } catch (e) { detailHistory = detailHistory || []; }
+  }
+  const scrollTop = $('dlgDetail').scrollTop;
+  let html = `<div>${nowCell(c)}</div>`;
+
+  const live = c.Live;
+  if (live && live.Tail && live.Tail.length) {
+    html += `<h3>Latest log lines (${esc(live.Mode)}, ${esc(ACTIVE_PHASES.includes(live.Phase) ? live.Phase : (live.Status || 'Done'))})</h3>`;
+    html += `<pre class="log">${colour(live.Tail)}</pre>`;
+  }
+
+  const k = c.LastCheck;
+  html += '<h3>Last check</h3>';
+  html += k ? `<dl class="kv">
+      <dt>Result</dt><dd>${badge(k.Status, tone(k.Status))} ${esc(when(k.At))}</dd>
+      <dt>Windows</dt><dd>${esc(k.OsCaption || '-')} ${k.OsVersion ? '(' + esc(k.OsVersion) + ')' : ''}</dd>
+      <dt>Free space</dt><dd>${k.FreeGB != null ? esc(k.FreeGB) + ' GB' : '-'}</dd>
+      <dt>Last boot</dt><dd>${k.LastBoot ? esc(when(k.LastBoot)) : '-'}</dd>
+      ${k.Note ? `<dt>Note</dt><dd>${esc(k.Note)}</dd>` : ''}
+      ${k.Note && k.Fix ? `<dt>How to fix</dt><dd>${esc(k.Fix)}</dd>` : ''}
+    </dl>${hint(k.Status)}` : '<div class="small">Not checked yet. Select it and press Check.</div>';
+
+  const scan = (detailHistory || []).find(h => h.Scan);
+  if (scan) {
+    const ups = scan.Scan.Updates || [];
+    html += `<h3>Updates needed at the last scan (${esc(when(scan.Finished))})</h3>`;
+    html += ups.length ? `<div class="tablewrap"><table class="small"><thead><tr><th>KB</th><th>In download</th><th>Note</th></tr></thead><tbody>` +
+      ups.map(u => `<tr><td>${esc(u.KB)}</td><td>${u.Have ? 'yes' : '<b style="color:var(--bad)">no</b>'}</td><td>${esc(u.Reason || '')}</td></tr>`).join('') +
+      '</tbody></table></div>' : '<div class="small">Nothing needed.</div>';
+  }
+
+  html += '<h3>History</h3>';
+  html += (detailHistory && detailHistory.length) ? `<div class="tablewrap"><table class="small"><thead><tr>
+      <th>When</th><th>Action</th><th>Result</th><th>Exit</th><th>Errors</th><th>Took</th><th>Build</th><th></th></tr></thead><tbody>` +
+    detailHistory.map(h => `<tr>
+      <td>${esc(when(h.Finished))}</td><td>${esc(KIND_LABEL[h.Kind] || h.Kind)}</td>
+      <td>${badge(h.Status, tone(h.Status))}${h.Detail ? `<div class="small">${withFix(h.Detail, h.Fix)}</div>` : ''}</td>
+      <td>${h.ExitCode != null ? esc(h.ExitCode) : ''}</td><td>${h.Errors ? esc(h.Errors) : ''}</td>
+      <td>${h.Seconds != null ? dur(h.Seconds * 1000) : ''}</td><td>${esc(h.OsVersion || '')}</td>
+      <td>${h.LogFile ? `<button class="link" data-log="${esc(h.LogFile)}" data-logname="${esc(h.Name)}">Log</button>` : ''}</td>
+    </tr>`).join('') + '</tbody></table></div>' : '<div class="small">Nothing yet.</div>';
+
+  $('detBody').innerHTML = html;
+  $('dlgDetail').scrollTop = scrollTop;
+}
+$('detClose').onclick = () => $('dlgDetail').close();
+
+// --------------------------------------------------------------------- log --
+
+function colour(lines) {
+  return lines.map(l => {
+    const e = esc(l);
+    if (/-\s+Error:/.test(l)) return `<span class="e">${e}</span>`;
+    if (/-\s+Warning:/.test(l)) return `<span class="w">${e}</span>`;
+    return e;
+  }).join('\n');
+}
+let logLines = [];
+function showLog() {
+  const only = $('logOnlyErr').checked;
+  const lines = only ? logLines.filter(l => /-\s+(Error|Warning):/.test(l)) : logLines;
+  $('logText').innerHTML = lines.length ? colour(lines) : (only ? 'No errors or warnings in this log.' : '(empty)');
+}
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-log]'); if (!b) return;
+  $('logTitle').textContent = b.dataset.logname + ' - ' + b.dataset.log;
+  $('logText').textContent = 'Loading ...';
+  $('dlgLog').showModal();
+  try {
+    logLines = (await api('api/log?file=' + encodeURIComponent(b.dataset.log))).split(/\r?\n/);
+    const errs = logLines.filter(l => /-\s+Error:/.test(l)).length;
+    $('logOnlyErr').checked = errs > 0;
+    showLog();
+  } catch (err) { $('logText').textContent = err.message; }
+});
+$('logOnlyErr').onchange = showLog;
+$('logClose').onclick = () => $('dlgLog').close();
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

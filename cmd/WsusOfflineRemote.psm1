@@ -41,6 +41,7 @@ $ErrorActionPreference = 'Stop'
 $script:WouConfig = @{
     InstallTaskName = 'WOUOfflineUpdate'
     ScanTaskName    = 'WOUOfflineScan'
+    WmiTaskName     = 'WOUOpenWmi'
     PayloadDir      = 'wsusoffline'
     WrapperName     = 'RunRemoteUpdate.cmd'
     ResultName      = 'result.txt'
@@ -355,7 +356,11 @@ function Test-WouTarget {
 
         WMI/DCOM is often blocked where SMB works, so FreeGB, OsCaption and
         LastBootUpTime are advisory: they come back $null rather than failing
-        the host.
+        the host. When the target's firewall is what blocks WMI, its WMI rules
+        are enabled through a one-off SYSTEM task and the reading is retried;
+        WmiOpened says that happened. If WMI still cannot be read, Note says
+        why, and Fix holds the command or setting to change on the target, for
+        a front end to show alongside it.
 
         A failed admin-share test reports the Win32 error behind it in
         AdminShareError, and Note names the fix that error implies - a refused
@@ -384,10 +389,13 @@ function Test-WouTarget {
         AdminShareError = 0
         FreeGB         = $null
         OsCaption      = $null
+        OsVersion      = $null
         LastBootUpTime = $null
         Busy           = $false
         BusyTask       = $null
         Note           = $null
+        Fix            = $null
+        WmiOpened      = $false
         CheckedAt      = Get-Date
     }
 
@@ -446,9 +454,14 @@ function Test-WouTarget {
             return $info
         }
 
-        $cim = New-WouCimSession -ComputerName $ComputerName -Credential $Credential
+        $wmi = Connect-WouCim -ComputerName $ComputerName -Credential $Credential
+        $info.WmiOpened = $wmi.Opened
+        $cim = $wmi.Session
         if ($null -eq $cim) {
-            $info.Note = "Connected, but WMI is unavailable, so free space and OS could not be read."
+            $advice = Get-WouWmiAdvice -ComputerName $ComputerName -Exception $wmi.Failure `
+                                       -Opened $wmi.Opened -OpenError $wmi.OpenError
+            $info.Note = $advice.Note
+            $info.Fix  = $advice.Fix
         } else {
             try {
                 $disk = Get-CimInstance -CimSession $cim -ClassName Win32_LogicalDisk `
@@ -458,10 +471,13 @@ function Test-WouTarget {
                 $os = Get-CimInstance -CimSession $cim -ClassName Win32_OperatingSystem -ErrorAction Stop
                 if ($os) {
                     $info.OsCaption      = ($os.Caption -replace '^Microsoft\s+', '').Trim()
+                    $info.OsVersion      = $os.Version
                     $info.LastBootUpTime = $os.LastBootUpTime
                 }
             } catch {
-                $info.Note = "Connected, but WMI is unavailable: $($_.Exception.Message)"
+                $advice = Get-WouWmiAdvice -ComputerName $ComputerName -Exception $_.Exception
+                $info.Note = $advice.Note
+                $info.Fix  = $advice.Fix
             } finally {
                 Remove-CimSession -CimSession $cim -ErrorAction SilentlyContinue
             }
@@ -688,8 +704,13 @@ function New-WouCimSession {
     # silently added a WinRM requirement the documentation explicitly disclaims.
     # WS-Management is still tried second, for a host hardened the other way
     # round - DCOM shut off, WinRM open.
-    param([string] $ComputerName, $Credential)
+    #
+    # -Failure, when given, receives the DCOM attempt's exception. That is the
+    # one worth explaining: the WS-Management fallback fails on nearly every
+    # host simply because WinRM was never set up, which says nothing useful.
+    param([string] $ComputerName, $Credential, [ref] $Failure)
 
+    $first = $null
     foreach ($protocol in 'Dcom', 'Wsman') {
         try {
             $args = @{ ComputerName  = $ComputerName
@@ -698,10 +719,157 @@ function New-WouCimSession {
             if ($null -ne $Credential) { $args.Credential = $Credential }
             return New-CimSession @args
         } catch {
+            if ($null -eq $first) { $first = $_.Exception }
             continue
         }
     }
+    if ($null -ne $Failure) { $Failure.Value = $first }
     return $null
+}
+
+function Get-WouCimErrorCode {
+    # Private. The Win32 HRESULT behind a CIM failure, as '0x800706BA', or ''.
+    # The message is localized, so it is only ever shown, never matched. The
+    # code is text because Windows PowerShell reads a literal such as
+    # 0x800706BA as a negative Int32, which never equals the unsigned value.
+    param($Exception)
+    try {
+        $raw = $Exception.ErrorData.CimInstanceProperties['error_Code'].Value
+        if ($null -ne $raw) { return '0x{0:X8}' -f [uint32] $raw }
+    } catch { }
+    return ''
+}
+
+# The "Windows Management Instrumentation (WMI)" firewall rule group, by the
+# resource name Windows uses for it in every language. The display name is
+# translated, so netsh's group="..." only finds it on an English system.
+$script:WouWmiFirewallGroup = '@FirewallAPI.dll,-34251'
+
+function Enable-WouRemoteWmi {
+    # Private. Enables the target's WMI firewall rules from here, through a
+    # one-off SYSTEM task - the same schtasks channel the runs use, which still
+    # works when the firewall is what keeps WMI out. Returns Ok and, when it did
+    # not work, Detail saying why. Never throws.
+    #
+    # The command goes in as -EncodedCommand so /TR carries no quotes: Windows
+    # PowerShell does not escape quotes inside an argument it hands to a native
+    # program, and schtasks would split the command at the first one.
+    param([string] $ComputerName, $Credential)
+
+    $task = $script:WouConfig.WmiTaskName
+    $base = @('/S', $ComputerName)
+    if ($null -ne $Credential) {
+        $base += @('/U', $Credential.UserName, '/P', $Credential.GetNetworkCredential().Password)
+    }
+    $command = "Enable-NetFirewallRule -Group '$script:WouWmiFirewallGroup'"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $run     = "powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded"
+
+    $create = Invoke-WouSchTasks ($base + @('/Create', '/TN', $task, '/RU', 'SYSTEM', '/RL', 'HIGHEST',
+                                            '/SC', 'ONCE', '/ST', '23:59', '/TR', $run, '/F'))
+    if ($create.Code -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Detail = "creating the task failed: $($create.Output)" }
+    }
+    try {
+        $start = Invoke-WouSchTasks ($base + @('/Run', '/TN', $task))
+        if ($start.Code -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Detail = "starting the task failed: $($start.Output)" }
+        }
+        # Last Result, the seventh /V column, is read rather than Status: it is
+        # a number in every language, 267011 until the task has run and 267009
+        # while it is running.
+        $last     = $null
+        $deadline = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $query = Invoke-WouSchTasks ($base + @('/Query', '/TN', $task, '/V', '/FO', 'CSV', '/NH'))
+            if ($query.Code -ne 0) { continue }
+            $row = $query.Output -split '\r?\n' | ConvertFrom-Csv -Header (1..40) | Select-Object -First 1
+            $value = if ($row) { "$($row.'7')" } else { '' }
+            if ($value -match '^-?\d+$' -and [int64] $value -notin 267011, 267009) {
+                $last = [int64] $value
+                break
+            }
+        }
+        if ($null -eq $last) {
+            return [pscustomobject]@{ Ok = $false; Detail = 'the task did not finish within a minute.' }
+        }
+        if ($last -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Detail = "Enable-NetFirewallRule exited $last on the target." }
+        }
+        return [pscustomobject]@{ Ok = $true; Detail = $null }
+    } finally {
+        $null = Invoke-WouSchTasks ($base + @('/Delete', '/TN', $task, '/F'))
+    }
+}
+
+function Connect-WouCim {
+    # Private. New-WouCimSession, and when the target's firewall is what keeps
+    # WMI out, enable its WMI rules and try once more. Only that failure is
+    # acted on: opening the firewall cannot help a refused logon or a stopped
+    # service, and is not a change to make on a guess.
+    #
+    # Returns Session ($null when there is none), Failure (the exception to
+    # explain), Opened (the rules were enabled by this call) and OpenError
+    # (why enabling them failed).
+    param([string] $ComputerName, $Credential)
+
+    $out = [pscustomobject]@{ Session = $null; Failure = $null; Opened = $false; OpenError = $null }
+    $failure = $null
+    $out.Session = New-WouCimSession -ComputerName $ComputerName -Credential $Credential -Failure ([ref] $failure)
+    $out.Failure = $failure
+    if ($null -ne $out.Session -or (Get-WouCimErrorCode $failure) -ne '0x800706BA') { return $out }
+
+    $open = Enable-WouRemoteWmi -ComputerName $ComputerName -Credential $Credential
+    if (-not $open.Ok) { $out.OpenError = $open.Detail; return $out }
+    $out.Opened = $true
+
+    $failure = $null
+    $out.Session = New-WouCimSession -ComputerName $ComputerName -Credential $Credential -Failure ([ref] $failure)
+    $out.Failure = $failure
+    return $out
+}
+
+function Get-WouWmiAdvice {
+    # Private. Turns a failed WMI reading into a Note (what happened) and a Fix
+    # (what to change on the target), the way Test-WouTarget does for the admin
+    # share. -Opened and -OpenError are Connect-WouCim's: what became of the
+    # attempt to open the firewall from here.
+    param([string] $ComputerName, $Exception, [bool] $Opened = $false, [string] $OpenError)
+
+    $code = Get-WouCimErrorCode $Exception
+    $why  = if ($Exception) { "$($Exception.Message)".Trim() } else { 'no answer' }
+
+    $firewall = "On $ComputerName, in an elevated prompt, allow WMI through the firewall: " +
+                "powershell -Command `"Enable-NetFirewallRule -Group '$script:WouWmiFirewallGroup'`""
+
+    switch ($code) {
+        # RPC_S_SERVER_UNAVAILABLE: nothing answered on TCP 135 or the dynamic
+        # RPC port behind it - the firewall, since SMB to the same host worked.
+        '0x800706BA' {
+            if ($Opened) {
+                return @{ Note = "Connected and enabled the WMI firewall rules, but WMI still did not answer ($why), so free space and OS could not be read."
+                          Fix  = "Something other than those rules is blocking WMI on $ComputerName. A firewall managed by Group Policy ignores local rules: enable the Windows Management Instrumentation (WMI) inbound rules in the GPO. A third-party firewall needs TCP 135 and the dynamic RPC ports allowed." }
+            }
+            if ($OpenError) {
+                return @{ Note = "Connected, but WMI did not answer ($why), and enabling its firewall rules from here failed: $OpenError"
+                          Fix  = $firewall }
+            }
+            return @{ Note = "Connected, but WMI did not answer ($why), so free space and OS could not be read."
+                      Fix  = $firewall }
+        }
+        # E_ACCESSDENIED: WMI answered and refused the account.
+        '0x80070005' {
+            return @{ Note = "Connected, but WMI refused the logon ($why), so free space and OS could not be read."
+                      Fix  = "The admin share accepted this account but WMI did not. On ${ComputerName}: for a local account on a workgroup machine, run " +
+                             'reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f' +
+                             '; otherwise give the account Remote Enable on root\cimv2 (wmimgmt.msc > WMI Control > Properties > Security).' }
+        }
+        default {
+            return @{ Note = "Connected, but WMI is unavailable ($why), so free space and OS could not be read."
+                      Fix  = "$firewall Also check that the Windows Management Instrumentation service (winmgmt) is running there." }
+        }
+    }
 }
 
 function Read-WouResultFile {
@@ -752,6 +920,391 @@ function Invoke-WouNetUse {
         Code   = $code
         Output = (@($lines) -join [Environment]::NewLine)
     }
+}
+
+# ------------------------------------------------------------ live status --
+
+function Read-WouLiveLog {
+    # Private. The part of a target's log this run has written, summarised for
+    # the live status file. $null when it cannot be read, which is normal while
+    # a feature upgrade has the target busy - the caller keeps the last reading.
+    param([string] $Path, [int] $SkipLines)
+
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $lines = @(Get-Content -LiteralPath $Path -ErrorAction Stop | Select-Object -Skip $SkipLines)
+    } catch {
+        return $null
+    }
+    # Certificates are logged as "Installed" too, so only count update packages.
+    return [pscustomobject]@{
+        Installed = @($lines | Where-Object { $_ -match '- Info: Installed .*\.(msu|cab|exe|msi)\s*$' }).Count
+        Errors    = @($lines | Where-Object { $_ -match '-\s+Error:' }).Count
+        Tail      = @($lines | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 15)
+    }
+}
+
+function Write-WouLiveStatus {
+    <#
+    .SYNOPSIS
+        Records where a run on one host has got to, for Show-RemoteProgress.ps1.
+
+    .DESCRIPTION
+        One JSON file per host in <LogDir>\live, replaced on every call. Written
+        to a temporary name and moved into place, so a reader never sees half a
+        file. Best effort throughout: a progress display must never be the
+        reason a run fails.
+    #>
+    param(
+        [Parameter(Mandatory)] [string] $LogDir,
+        [Parameter(Mandatory)] [string] $ComputerName,
+        [string]   $Mode = 'Install',
+        [Parameter(Mandatory)] [string] $Phase,
+        [datetime] $Started = (Get-Date),
+        [string]   $Status,
+        [string]   $Detail,
+        $ExitCode,
+        $LogInfo
+    )
+
+    try {
+        $dir = Join-Path $LogDir 'live'
+        if (-not (Test-Path -LiteralPath $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
+
+        $doc = [ordered]@{
+            ComputerName = $ComputerName
+            Mode         = $Mode
+            Phase        = $Phase
+            Status       = $Status
+            Detail       = $Detail
+            ExitCode     = $ExitCode
+            Started      = $Started.ToString('o')
+            Updated      = (Get-Date).ToString('o')
+            Installed    = if ($LogInfo) { $LogInfo.Installed } else { $null }
+            Errors       = if ($LogInfo) { $LogInfo.Errors } else { $null }
+            # Plain strings: lines from Get-Content carry PSPath and friends, and
+            # ConvertTo-Json in 5.1 serialises those as objects, not strings.
+            Tail         = if ($LogInfo) { [string[]] @($LogInfo.Tail | ForEach-Object { [string] $_ }) } else { @() }
+        }
+
+        $file = Join-Path $dir (($ComputerName -replace '[^\w\.\-]', '_') + '.json')
+        $tmp  = "$file.tmp"
+        [System.IO.File]::WriteAllText($tmp, ($doc | ConvertTo-Json -Depth 3),
+                                       (New-Object System.Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $file -Force
+    } catch {
+        Write-Verbose "Live status for ${ComputerName} not written: $($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------- progress page --
+#
+# A page on http://localhost:<port>/ that renders the live status files. It is
+# served from a runspace inside the calling process with System.Net.HttpListener,
+# so it needs nothing beyond Windows PowerShell itself: no module, no web server
+# and - because it binds to localhost only - no administrative rights or URL ACL.
+
+$script:WouProgressPage = @'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote Update Progress</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --fg: #1d2330; --muted: #667085; --line: #e3e6ec;
+    --ok: #1a7f37; --warn: #9a6700; --bad: #c62828; --run: #1f6feb; --idle: #8a919c;
+    --log: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b1f27; --fg: #e6e9ef; --muted: #98a2b3; --line: #2b313c;
+      --ok: #3fb950; --warn: #d29922; --bad: #f85149; --run: #58a6ff; --idle: #8b949e;
+      --log: #11141a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  .counts { color: var(--muted); }
+  .counts b { color: var(--fg); font-weight: 600; }
+  .spacer { flex: 1; }
+  label { color: var(--muted); user-select: none; }
+  .host { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 12px 14px; margin-bottom: 10px; border-left: 4px solid var(--idle); }
+  .host.run  { border-left-color: var(--run); }
+  .host.ok   { border-left-color: var(--ok); }
+  .host.warn { border-left-color: var(--warn); }
+  .host.bad  { border-left-color: var(--bad); }
+  .top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+  .name { font-weight: 600; font-size: 15px; }
+  .badge { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+           color: #fff; background: var(--idle); }
+  .run .badge { background: var(--run); }
+  .ok .badge { background: var(--ok); }
+  .warn .badge { background: var(--warn); }
+  .bad .badge { background: var(--bad); }
+  .meta { color: var(--muted); font-size: 13px; }
+  .stale { color: var(--warn); font-weight: 600; }
+  .bar { height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; width: 30%; background: var(--run);
+           animation: slide 1.6s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  @media (prefers-reduced-motion: reduce) { .bar i { animation: none; width: 100%; opacity: .5; } }
+  .detail { margin-top: 6px; }
+  .last { margin-top: 6px; font-family: Consolas, ui-monospace, monospace; font-size: 12.5px;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  pre { background: var(--log); border-radius: 6px; padding: 8px 10px; margin: 6px 0 0;
+        font: 12px/1.5 Consolas, ui-monospace, monospace; overflow-x: auto; white-space: pre; }
+  .empty, .err { color: var(--muted); padding: 30px 0; text-align: center; }
+  .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Remote update progress</h1>
+    <span class="counts" id="counts"></span>
+    <span class="spacer"></span>
+    <label><input type="checkbox" id="hideDone"> Hide finished</label>
+    <span class="meta" id="clock"></span>
+  </header>
+  <div id="list"></div>
+</main>
+<script>
+const ACTIVE = ['Queued', 'Connecting', 'Copying', 'Running', 'Collecting'];
+const OK   = ['Complete', 'Scanned', 'Cleaned'];
+const WARN = ['RebootRequired', 'RecallRequired', 'CompletedWithErrors', 'ScannedWithErrors', 'AlreadyRunning', 'Busy'];
+let openTails = new Set();
+let hideDone = false;
+try { hideDone = localStorage.getItem('wou-hide-done') === '1'; } catch (e) {}
+document.getElementById('hideDone').checked = hideDone;
+document.getElementById('hideDone').onchange = e => {
+  hideDone = e.target.checked;
+  try { localStorage.setItem('wou-hide-done', hideDone ? '1' : '0'); } catch (err) {}
+  refresh();
+};
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function dur(ms) {
+  if (!(ms >= 0)) return '-';
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return (h ? h + 'h ' : '') + (h || m ? m + 'm ' : '') + (s % 60) + 's';
+}
+function cls(h) {
+  if (ACTIVE.includes(h.Phase)) return 'run';
+  if (OK.includes(h.Status)) return 'ok';
+  if (WARN.includes(h.Status)) return 'warn';
+  return 'bad';
+}
+
+function render(data) {
+  const now = Date.parse(data.now);
+  let hosts = data.hosts.slice().sort((a, b) =>
+    (ACTIVE.includes(b.Phase) - ACTIVE.includes(a.Phase)) || (Date.parse(b.Updated) - Date.parse(a.Updated)));
+  const active = hosts.filter(h => ACTIVE.includes(h.Phase)).length;
+  document.getElementById('counts').innerHTML =
+    `<b>${active}</b> active &middot; <b>${hosts.length - active}</b> finished`;
+  if (hideDone) hosts = hosts.filter(h => ACTIVE.includes(h.Phase));
+
+  const list = document.getElementById('list');
+  if (!hosts.length) {
+    list.innerHTML = '<div class="empty">' + (data.hosts.length ? 'Nothing running.' :
+      'No runs recorded yet. Start Invoke-RemoteUpdate.ps1 and hosts appear here.') + '</div>';
+    return;
+  }
+
+  list.innerHTML = hosts.map(h => {
+    const c = cls(h), started = Date.parse(h.Started), updated = Date.parse(h.Updated);
+    const running = ACTIVE.includes(h.Phase);
+    const elapsed = running ? now - started : updated - started;
+    // A run polls every 15 seconds; a minute and a half of silence while it
+    // should be polling means the process that owned it has gone.
+    const stale = h.Phase === 'Running' && now - updated > 90000;
+    const label = running ? h.Phase : (h.Status || 'Done');
+    const tail = h.Tail || [];
+    const last = tail.length ? tail[tail.length - 1].replace(/^.*? - (Info|Warning|Error): /, '$1: ') : '';
+    const bits = [h.Mode, (running ? 'elapsed ' : 'took ') + dur(elapsed)];
+    if (h.Installed != null) bits.push(h.Installed + ' installed');
+    if (h.Errors) bits.push(h.Errors + ' error' + (h.Errors > 1 ? 's' : ''));
+    if (h.ExitCode != null) bits.push('exit ' + h.ExitCode);
+    if (!running) bits.push('finished ' + dur(now - updated) + ' ago');
+    const key = h.ComputerName;
+    return `<div class="host ${c}">
+      <div class="top">
+        <span class="name">${esc(h.ComputerName)}</span>
+        <span class="badge">${esc(label)}</span>
+        <span class="meta">${esc(bits.join(' \u00b7 '))}</span>
+        ${stale ? `<span class="stale">no update for ${dur(now - updated)}</span>` : ''}
+      </div>
+      ${running && !stale ? '<div class="bar"><i></i></div>' : ''}
+      ${h.Detail ? `<div class="detail">${esc(h.Detail)}</div>` : ''}
+      ${last ? `<div class="last" title="${esc(last)}">${esc(last)}</div>` : ''}
+      ${tail.length ? `<details data-key="${esc(key)}" ${openTails.has(key) ? 'open' : ''}>
+        <summary>Log (last ${tail.length} lines)</summary><pre>${esc(tail.join('\n'))}</pre></details>` : ''}
+    </div>`;
+  }).join('');
+
+  list.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => {
+    d.open ? openTails.add(d.dataset.key) : openTails.delete(d.dataset.key);
+  }));
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('api/status', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+    document.getElementById('clock').textContent = 'updated ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('clock').innerHTML = '<span class="stale">not updating - the run that served this page has ended</span>';
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
+'@
+
+
+# The request loop runs in a runspace of its own, which has none of this
+# module's functions, so it is self-contained and handed over as text.
+$script:WouProgressLoop = {
+    param([System.Net.HttpListener] $Listener, [string] $LiveDir, [string] $Page)
+
+    function Send-Body($Context, [int] $Code, [string] $Type, [string] $Body) {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $resp  = $Context.Response
+        $resp.StatusCode      = $Code
+        $resp.ContentType     = $Type
+        $resp.ContentLength64 = $bytes.Length
+        $resp.Headers['Cache-Control'] = 'no-store'
+        $resp.OutputStream.Write($bytes, 0, $bytes.Length)
+        $resp.OutputStream.Close()
+    }
+
+    function Get-StatusJson {
+        # The status files are already JSON, so they are spliced into the array
+        # as they are rather than parsed and re-serialised. One that cannot be
+        # read - caught mid-replace - is picked up on the next refresh.
+        $docs = New-Object System.Collections.Generic.List[string]
+        if (Test-Path -LiteralPath $LiveDir) {
+            foreach ($f in Get-ChildItem -LiteralPath $LiveDir -Filter '*.json' -File) {
+                try {
+                    $text = [System.IO.File]::ReadAllText($f.FullName).Trim()
+                    if ($text.StartsWith('{')) { $docs.Add($text) }
+                } catch { }
+            }
+        }
+        return '{"now":"' + (Get-Date).ToString('o') + '","hosts":[' + ($docs -join ',') + ']}'
+    }
+
+    while ($Listener.IsListening) {
+        # Waiting in short slices rather than in GetContext() lets Stop() on the
+        # listener end this loop promptly.
+        $pending = $Listener.BeginGetContext($null, $null)
+        while (-not $pending.AsyncWaitHandle.WaitOne(500)) {
+            if (-not $Listener.IsListening) { return }
+        }
+        try {
+            $ctx = $Listener.EndGetContext($pending)
+        } catch {
+            if ($Listener.IsListening) { continue } else { return }
+        }
+
+        try {
+            if ($ctx.Request.HttpMethod -ne 'GET') {
+                Send-Body $ctx 405 'text/plain' 'GET only'
+            } else {
+                switch ($ctx.Request.Url.AbsolutePath) {
+                    '/'           { Send-Body $ctx 200 'text/html; charset=utf-8' $Page }
+                    '/api/status' { Send-Body $ctx 200 'application/json; charset=utf-8' (Get-StatusJson) }
+                    default       { Send-Body $ctx 404 'text/plain' 'Not found' }
+                }
+            }
+        } catch {
+            # A browser that went away mid-response is not worth stopping for.
+        }
+    }
+}
+
+function Start-WouProgressServer {
+    <#
+    .SYNOPSIS
+        Serves the progress page in the background of the calling session.
+
+    .DESCRIPTION
+        Returns a handle for Stop-WouProgressServer, or $null when the port
+        cannot be bound - most often because another run is already serving
+        the page there, which is not a reason to stop this run.
+
+    .PARAMETER LiveDir
+        The directory Write-WouLiveStatus writes to, normally log\remote\live.
+
+    .PARAMETER Open
+        Also open the page in the default browser. Started through explorer.exe
+        so that an elevated run does not start an elevated browser.
+    #>
+    param(
+        [Parameter(Mandatory)] [string] $LiveDir,
+        [ValidateRange(1024, 65535)]
+        [int]    $Port = 8642,
+        [switch] $Open
+    )
+
+    $url      = "http://localhost:$Port/"
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add($url)
+    try {
+        $listener.Start()
+    } catch {
+        Write-Verbose "Progress page not started on ${url}: $($_.Exception.Message)"
+        $listener.Close()
+        return $null
+    }
+
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript($script:WouProgressLoop.ToString()).
+                AddArgument($listener).AddArgument($LiveDir).AddArgument($script:WouProgressPage)
+    $async = $ps.BeginInvoke()
+
+    if ($Open) {
+        try { Start-Process -FilePath 'explorer.exe' -ArgumentList $url } catch { }
+    }
+
+    return [pscustomobject]@{
+        Url        = $url
+        Listener   = $listener
+        PowerShell = $ps
+        Async      = $async
+    }
+}
+
+function Stop-WouProgressServer {
+    <#
+        Ends what Start-WouProgressServer started. Safe to call with $null, and
+        more than once.
+
+        -LingerSeconds keeps serving that long first. The page polls every five
+        seconds, so a server stopped the moment the last host finishes leaves
+        the page showing that host as still running.
+    #>
+    param($Server, [int] $LingerSeconds = 0)
+
+    if ($null -eq $Server -or $null -eq $Server.PowerShell) { return }
+    if ($LingerSeconds -gt 0) { Start-Sleep -Seconds $LingerSeconds }
+    try { $Server.Listener.Stop(); $Server.Listener.Close() } catch { }
+    # The loop notices the stopped listener within half a second.
+    try { $null = $Server.PowerShell.EndInvoke($Server.Async) } catch { }
+    $Server.PowerShell.Dispose()
+    $Server.PowerShell = $null
 }
 
 function Invoke-HostRun {
@@ -832,6 +1385,7 @@ function Invoke-HostRun {
         ScanPath     = $null
         Scan         = $null
         Detail       = $null
+        WmiOpened    = $false
     }
 
     # Start-Job serialisation can hand back a PSCredential as a plain object.
@@ -864,6 +1418,16 @@ function Invoke-HostRun {
     $createdRoot = $false
     $taskCreated = $false
     $preLines    = 0
+
+    # Progress for Show-RemoteProgress.ps1. $lastLog survives a poll in which
+    # the target's log could not be read, so the display does not blank out.
+    $lastLog = $null
+    $live = {
+        param([string] $Phase, [string] $Note)
+        Write-WouLiveStatus -LogDir $LogDir -ComputerName $TargetHost -Mode $Mode -Phase $Phase `
+                            -Started $started -Detail $Note -LogInfo $lastLog
+    }
+    & $live 'Connecting'
 
     # do/while($false) so every exit path is a break: the result object must be
     # emitted after the finally has run, otherwise Start-Job serialises it before
@@ -911,8 +1475,12 @@ function Invoke-HostRun {
 
             # Advisory only: WMI/DCOM is often blocked even where SMB works, and
             # a missing free-space reading is not a reason to skip a host.
+            # Connect-WouCim enables the target's WMI firewall rules when they
+            # are the reason, so the next Check can read the machine too.
             try {
-                $cim = New-WouCimSession -ComputerName $TargetHost -Credential $Credential
+                $wmi = Connect-WouCim -ComputerName $TargetHost -Credential $Credential
+                $result.WmiOpened = $wmi.Opened
+                $cim = $wmi.Session
                 if ($null -eq $cim) { throw 'no CIM session' }
                 try {
                     $disk = Get-CimInstance -CimSession $cim -ClassName Win32_LogicalDisk `
@@ -959,6 +1527,7 @@ function Invoke-HostRun {
             # /MIR also clears any result.txt, wrapper and scan\ directory left
             # by an earlier run, since none of them exist in the source tree.
             # That is what keeps a stale scan from being read as a fresh one.
+            & $live 'Copying' ('Mirroring {0:N1} GB payload to {1}' -f ($PayloadBytes / 1GB), $uncPayload)
             $roboOut = & robocopy.exe $PayloadSource $uncPayload /MIR /XJ /R:2 /W:5 /MT:16 /NFL /NDL /NP /NJH 2>&1
             $roboCode = $LASTEXITCODE
             # robocopy packs its result into bits; 0-7 are success, 8 and up are not.
@@ -1027,12 +1596,19 @@ function Invoke-HostRun {
             # target whose task interface has genuinely died still gives up
             # rather than waiting out the whole timeout.
             $queryFails = 0
+            $liveLog    = if ($isScan) { Join-Path $uncScanDir 'scan.log' } else { $uncUpdateLog }
+            $liveSkip   = if ($isScan) { 0 } else { $preLines }
+            & $live 'Running'
 
             while ((Get-Date) -lt $deadline) {
                 Start-Sleep -Seconds $PollSeconds
 
                 $exitCode = Read-WouResultFile $resultFile
                 if ($null -ne $exitCode) { break }
+
+                $info = Read-WouLiveLog -Path $liveLog -SkipLines $liveSkip
+                if ($null -ne $info) { $lastLog = $info }
+                & $live 'Running'
 
                 $state = Invoke-WouSchTasks (@('/S', $TargetHost) + $credArgs +
                                              @('/Query', '/TN', $taskName, '/FO', 'CSV', '/NH'))
@@ -1078,6 +1654,9 @@ function Invoke-HostRun {
             }
 
             # -- collect -------------------------------------------------------
+            & $live 'Collecting'
+            $info = Read-WouLiveLog -Path $liveLog -SkipLines $liveSkip
+            if ($null -ne $info) { $lastLog = $info }
             if ($isScan) {
                 # The whole scan\ directory comes back, not a delta: ScanOnly.cmd
                 # writes a fresh scan.log each run and /MIR removed the previous
@@ -1170,6 +1749,9 @@ function Invoke-HostRun {
     } while ($false)
 
     $result.Duration = (Get-Date) - $started
+    Write-WouLiveStatus -LogDir $LogDir -ComputerName $TargetHost -Mode $Mode -Phase 'Done' `
+                        -Started $started -Status $result.Status -Detail $result.Detail `
+                        -ExitCode $result.ExitCode -LogInfo $lastLog
     $result
 }
 
@@ -1347,6 +1929,9 @@ Export-ModuleMember -Function @(
     'Test-WouTarget'
     'Get-ScanResult'
     'Invoke-HostRun'
+    'Write-WouLiveStatus'
+    'Start-WouProgressServer'
+    'Stop-WouProgressServer'
     'Remove-WouStaging'
     'Stop-WouRun'
 )
