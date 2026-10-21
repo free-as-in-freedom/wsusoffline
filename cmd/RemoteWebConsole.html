@@ -123,6 +123,7 @@
       <button data-action="Scan" title="List the updates it needs. Installs nothing.">Scan</button>
       <button data-action="Install" title="Install updates, including build upgrades. Never restarts the client.">Install</button>
       <button data-action="Cleanup" title="Remove a payload left staged on the client">Clean up</button>
+      <button data-action="Restart" title="Restart the client after a warning to anyone signed in. Skipped while an update is running on it.">Restart</button>
       <button data-action="Cancel" class="danger" title="Stop queued or running work on the selected clients">Cancel</button>
       <span class="sep"></span>
       <button id="btnRemove" class="danger">Remove</button>
@@ -195,10 +196,11 @@
 <script>
 const TOKEN = document.querySelector('meta[name="wou-token"]').content;
 const ACTIVE_PHASES = ['Queued', 'Connecting', 'Copying', 'Running', 'Collecting'];
-const OK   = ['Complete', 'Scanned', 'Cleaned', 'Ready'];
+const OK   = ['Complete', 'Scanned', 'Cleaned', 'Ready', 'Restarting'];
 const WARN = ['RebootRequired', 'RecallRequired', 'CompletedWithErrors', 'ScannedWithErrors',
               'AlreadyRunning', 'Busy', 'Cancelled', 'Timeout'];
-const KIND_LABEL = { Check: 'Check', Scan: 'Scan', Install: 'Install', Cleanup: 'Clean up', Cancel: 'Cancel' };
+const NEEDS_RESTART = ['RebootRequired', 'RecallRequired'];
+const KIND_LABEL = { Check: 'Check', Scan: 'Scan', Install: 'Install', Cleanup: 'Clean up', Cancel: 'Cancel', Restart: 'Restart' };
 const HINTS = {
   NoAdminShare: 'The client refused this console. Edit it to save an administrator user and password; a workgroup machine also needs LocalAccountTokenFilterPolicy=1.',
   AuthFailed: 'The saved user name or password was rejected. Edit the client and enter them again.',
@@ -210,6 +212,7 @@ const HINTS = {
   Timeout: 'No result in time. The update may still be running on the client; Check it before trying again.',
   NoResult: 'The task on the client stopped without a result. Open the log.',
   AlreadyRunning: 'Another run is already in progress on this client. Wait for it, or Cancel it.',
+  Restarting: 'Give it a few minutes to come back, then run Install again.',
   Busy: 'A WSUS Offline task is running on this client right now.',
   InsufficientSpace: 'Not enough free space on the client for the payload.',
   CopyFailed: 'Copying the payload failed. Check the network and the free space on the client.',
@@ -352,7 +355,12 @@ function lastRunCell(c) {
   if (r.ScanSummary) bits.push(r.ScanSummary.Applicable + ' needed, ' + r.ScanSummary.NotInPayload + ' not downloaded');
   let html = badge(r.Status, tone(r.Status)) + ` <span class="small">${esc(bits.join(' \u00b7 '))}</span>`;
   if (r.Detail) html += `<div class="small">${esc(r.Detail)}</div>`;
-  html += hint(r.Status);
+  if (NEEDS_RESTART.includes(r.Status) && c.RestartedAt) {
+    html += `<div class="hint ok">Restarted ${esc(ago(c.RestartedAt))}. Run Install again once it is back.</div>`;
+  } else {
+    html += hint(r.Status);
+    if (NEEDS_RESTART.includes(r.Status) && !c.Op) html += '<button class="link" data-restart>Restart now</button>';
+  }
   return html;
 }
 
@@ -418,6 +426,7 @@ $('rows').addEventListener('click', e => {
   const name = tr.dataset.name;
   if (e.target.matches('[data-detail]')) return openDetail(name);
   if (e.target.matches('[data-edit]')) return openEdit(name);
+  if (e.target.matches('[data-restart]')) return runAction('Restart', [name]);
   if (e.target.matches('button')) return;
   if (selected.has(name)) selected.delete(name); else selected.add(name);
   render();
@@ -427,17 +436,19 @@ $('pickAll').onchange = e => {
   render();
 };
 
-document.querySelectorAll('[data-action]').forEach(b => b.onclick = async () => {
-  const action = b.dataset.action;
-  const names = [...selected];
+async function runAction(action, names) {
   if (action === 'Install' && !confirm(`Install updates on ${names.length} client(s)?\n\n${names.join(', ')}\n\nNo client is restarted.`)) return;
   if (action === 'Cancel' && !confirm(`Cancel work on ${names.length} client(s)?`)) return;
+  if (action === 'Restart' && !confirm(`Restart ${names.length} client(s)?\n\n${names.join(', ')}\n\n` +
+      `Anyone signed in gets ${state.Tree.RestartDelay} seconds of warning and should save their work. ` +
+      'A client with an update running is skipped.')) return;
   try {
     const r = await api('api/action', { Action: action, Names: names, KeepPayload: keep });
     say(r.message);
   } catch (e) { say(e.message, true); }
   refresh();
-});
+}
+document.querySelectorAll('[data-action]').forEach(b => b.onclick = () => runAction(b.dataset.action, [...selected]));
 
 $('btnRemove').onclick = async () => {
   const names = [...selected];

@@ -26,10 +26,11 @@
     The first start imports cmd\remote-targets.txt, when it exists, so a list
     kept for the command line is not typed in twice.
 
-    Reboot behaviour matches the other two front ends: no target is ever
-    restarted. A machine that needs a restart is reported as RebootRequired or
-    RecallRequired, and picked up by the next Install after it has been
-    rebooted.
+    No run restarts a target, as in the other two front ends. A machine that
+    needs a restart is reported as RebootRequired or RecallRequired, and picked
+    up by the next Install after it has been rebooted. The Restart button does
+    that reboot on request: signed-in users get -RestartDelaySeconds of warning,
+    and a machine with a WSUS Offline task running is left alone.
 
     The listener binds to localhost only. Because the page can start installs,
     every API call must carry a key generated at startup and embedded in the
@@ -52,6 +53,10 @@
 .PARAMETER TimeoutMinutes
     Per-machine timeout for an install. A scan uses a third of it, with a
     ten-minute floor, as in Show-RemoteUpdateGui.ps1.
+
+.PARAMETER RestartDelaySeconds
+    How long Restart warns anyone signed in to a client before it restarts.
+    Defaults to 60.
 
 .PARAMETER ProfileDir
     Where the client list and history are kept. Defaults to
@@ -77,6 +82,8 @@ param(
     [string] $StagingRoot = 'C:\temp',
     [ValidateRange(1, 1440)]
     [int]    $TimeoutMinutes = 180,
+    [ValidateRange(0, 600)]
+    [int]    $RestartDelaySeconds = 60,
     [string] $ProfileDir = (Join-Path $env:APPDATA 'WsusOfflineRemote'),
     [switch] $NoBrowser
 )
@@ -128,6 +135,7 @@ $script:Tree = [ordered]@{
     Profile   = $ProfileDir
     Staging   = $StagingRoot
     Throttle  = $Throttle
+    RestartDelay = $RestartDelaySeconds
     Computer  = $env:COMPUTERNAME
 }
 
@@ -278,6 +286,10 @@ function Start-QueuedWork {
                 $command = 'Stop-WouRun'
                 $params  = @{ ComputerName = $item.Name; Mode = 'Both'; Credential = $cred }
             }
+            'Restart' {
+                $command = 'Restart-WouTarget'
+                $params  = @{ ComputerName = $item.Name; DelaySeconds = $RestartDelaySeconds; Credential = $cred }
+            }
             default {
                 $isScan  = $item.Kind -eq 'Scan'
                 $command = 'Invoke-HostRun'
@@ -369,6 +381,10 @@ function Complete-Work {
             }
         }
         'Cleanup' {
+            $entry.Status = if ($res) { $res.Status } else { 'Failed' }
+            $entry.Detail = if ($res) { $res.Detail } else { $why }
+        }
+        'Restart' {
             $entry.Status = if ($res) { $res.Status } else { 'Failed' }
             $entry.Detail = if ($res) { $res.Detail } else { $why }
         }
@@ -475,6 +491,9 @@ function Get-State {
     $clients = foreach ($c in $script:Clients) {
         $mine = @($script:History | Where-Object { $_.Name -eq $c.Name })
         $lastRun = $mine | Where-Object { $_.Kind -in 'Scan', 'Install' } | Select-Object -Last 1
+        # A restart since the last run answers its RebootRequired/RecallRequired.
+        $restart = $mine | Where-Object { $_.Kind -eq 'Restart' -and $_.Status -eq 'Restarting' } | Select-Object -Last 1
+        if ($restart -and $lastRun -and [datetime] $restart.Finished -lt [datetime] $lastRun.Finished) { $restart = $null }
         $op = $script:Ops[$c.Name]
         [pscustomobject]@{
             Name        = $c.Name
@@ -486,6 +505,7 @@ function Get-State {
             Op          = if ($op) { [pscustomobject]@{ Kind = $op.Kind; State = $op.State; Since = $op.Since.ToString('o') } } else { $null }
             Live        = Read-LiveStatus $c.Name
             LastRun     = Get-HistorySummary $lastRun
+            RestartedAt = if ($restart) { $restart.Finished } else { $null }
             Last        = Get-HistorySummary ($mine | Select-Object -Last 1)
             OsVersion   = ($mine | Where-Object { $_.OsVersion } | Select-Object -Last 1).OsVersion
         }
@@ -616,7 +636,7 @@ function Invoke-Api {
                 Send-Json $Context @{ ok = $true; message = "Cancelling $($done.Count) client(s)." }
                 return
             }
-            if ($action -notin 'Check', 'Scan', 'Install', 'Cleanup') {
+            if ($action -notin 'Check', 'Scan', 'Install', 'Cleanup', 'Restart') {
                 Send-Json $Context @{ ok = $false; message = "Unknown action '$action'." } 400; return
             }
             $started = @(); $skipped = @()

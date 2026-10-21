@@ -42,6 +42,7 @@ $script:WouConfig = @{
     InstallTaskName = 'WOUOfflineUpdate'
     ScanTaskName    = 'WOUOfflineScan'
     WmiTaskName     = 'WOUOpenWmi'
+    RestartTaskName = 'WOURestart'
     PayloadDir      = 'wsusoffline'
     WrapperName     = 'RunRemoteUpdate.cmd'
     ResultName      = 'result.txt'
@@ -746,24 +747,39 @@ function Get-WouCimErrorCode {
 $script:WouWmiFirewallGroup = '@FirewallAPI.dll,-34251'
 
 function Enable-WouRemoteWmi {
-    # Private. Enables the target's WMI firewall rules from here, through a
-    # one-off SYSTEM task - the same schtasks channel the runs use, which still
-    # works when the firewall is what keeps WMI out. Returns Ok and, when it did
-    # not work, Detail saying why. Never throws.
+    # Private. Enables the target's WMI firewall rules from here. Returns Ok
+    # and, when it did not work, Detail saying why. Never throws.
+    param([string] $ComputerName, $Credential)
+
+    return Invoke-WouSystemCommand -ComputerName $ComputerName -Credential $Credential `
+               -TaskName $script:WouConfig.WmiTaskName `
+               -Command "Enable-NetFirewallRule -Group '$script:WouWmiFirewallGroup'"
+}
+
+function Invoke-WouSystemCommand {
+    # Private. Runs one PowerShell command on the target as SYSTEM, through a
+    # one-off scheduled task - the same schtasks channel the runs use, which
+    # still works when the firewall keeps WMI and remote shutdown out. Waits up
+    # to a minute for it to finish, deletes the task, and returns Ok and, when
+    # it did not work, Detail saying why. Never throws.
     #
     # The command goes in as -EncodedCommand so /TR carries no quotes: Windows
     # PowerShell does not escape quotes inside an argument it hands to a native
-    # program, and schtasks would split the command at the first one.
-    param([string] $ComputerName, $Credential)
+    # program, and schtasks would split the command at the first one. Encoding
+    # roughly triples its length against the 261-character /TR limit, so keep
+    # commands to about 60 characters.
+    param([string] $ComputerName, $Credential, [string] $TaskName, [string] $Command)
 
-    $task = $script:WouConfig.WmiTaskName
+    $task = $TaskName
     $base = @('/S', $ComputerName)
     if ($null -ne $Credential) {
         $base += @('/U', $Credential.UserName, '/P', $Credential.GetNetworkCredential().Password)
     }
-    $command = "Enable-NetFirewallRule -Group '$script:WouWmiFirewallGroup'"
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
     $run     = "powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded"
+    if ($run.Length -gt 261) {
+        return [pscustomobject]@{ Ok = $false; Detail = "the command is too long for a scheduled task ($($run.Length) characters)." }
+    }
 
     $create = Invoke-WouSchTasks ($base + @('/Create', '/TN', $task, '/RU', 'SYSTEM', '/RL', 'HIGHEST',
                                             '/SC', 'ONCE', '/ST', '23:59', '/TR', $run, '/F'))
@@ -795,7 +811,7 @@ function Enable-WouRemoteWmi {
             return [pscustomobject]@{ Ok = $false; Detail = 'the task did not finish within a minute.' }
         }
         if ($last -ne 0) {
-            return [pscustomobject]@{ Ok = $false; Detail = "Enable-NetFirewallRule exited $last on the target." }
+            return [pscustomobject]@{ Ok = $false; Detail = "the command exited $last on the target." }
         }
         return [pscustomobject]@{ Ok = $true; Detail = $null }
     } finally {
@@ -1912,6 +1928,77 @@ function Stop-WouRun {
     return [pscustomobject]@{ ComputerName = $ComputerName; TasksEnded = $ended }
 }
 
+function Restart-WouTarget {
+    <#
+    .SYNOPSIS
+        Restarts one target, on the operator's say-so, so a RebootRequired or
+        RecallRequired machine can carry on with its next Install.
+
+    .DESCRIPTION
+        Nothing else in this module restarts a machine; this is only ever called
+        for a client the operator picked. shutdown.exe runs on the target as
+        SYSTEM through a one-off scheduled task, so it needs nothing beyond what
+        a run needs - remote shutdown and its firewall rule stay as they are.
+
+        Anyone signed in to the target sees Windows' restart warning for
+        -DelaySeconds first, and the restart is recorded in its event log as a
+        planned one for a hotfix.
+
+        A target with a WSUS Offline task running is left alone and reported as
+        Busy: restarting under an installation is how machines are broken.
+
+        Status is Restarting when the restart was scheduled, Busy, or Failed
+        with Detail saying why.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ComputerName,
+
+        [ValidateRange(0, 600)]
+        [int] $DelaySeconds = 60,
+        $Credential
+    )
+
+    $cfg = $script:WouConfig
+    if ($null -ne $Credential -and $Credential -isnot [System.Management.Automation.PSCredential]) {
+        $Credential = New-Object System.Management.Automation.PSCredential(
+            $Credential.UserName, $Credential.Password)
+    }
+    $credArgs = @()
+    if ($null -ne $Credential) {
+        $credArgs = @('/U', $Credential.UserName, '/P', $Credential.GetNetworkCredential().Password)
+    }
+    $result = [pscustomobject]@{ ComputerName = $ComputerName; Status = 'Failed'; Detail = $null }
+
+    foreach ($task in @($cfg.InstallTaskName, $cfg.ScanTaskName)) {
+        $state = Invoke-WouSchTasks (@('/S', $ComputerName) + $credArgs +
+                                     @('/Query', '/TN', $task, '/FO', 'CSV', '/NH'))
+        if ($state.Code -eq 0 -and $state.Output -match 'Running') {
+            $result.Status = 'Busy'
+            $result.Detail = "$task is running; the client was not restarted."
+            return $result
+        }
+    }
+
+    # p:2:17 is "Operating System: Hot fix (Planned)". The explicit exit hands
+    # shutdown.exe's own code back, so 1190 - a shutdown already scheduled -
+    # can be told apart from a refusal.
+    $run = Invoke-WouSystemCommand -ComputerName $ComputerName -Credential $Credential `
+               -TaskName $cfg.RestartTaskName `
+               -Command "shutdown /r /t $DelaySeconds /d p:2:17 /c 'Finishing updates';exit `$LASTEXITCODE"
+    if ($run.Ok) {
+        $result.Status = 'Restarting'
+        $result.Detail = "Restarting in $DelaySeconds seconds. Run Install again once it is back."
+    } elseif ($run.Detail -match 'exited 1190 ') {
+        $result.Status = 'Restarting'
+        $result.Detail = 'A restart or shutdown was already scheduled on the client.'
+    } else {
+        $result.Detail = "Could not restart the client: $($run.Detail)"
+    }
+    return $result
+}
+
 
 Export-ModuleMember -Function @(
     'Get-WouRemoteConfig'
@@ -1934,4 +2021,5 @@ Export-ModuleMember -Function @(
     'Stop-WouProgressServer'
     'Remove-WouStaging'
     'Stop-WouRun'
+    'Restart-WouTarget'
 )
