@@ -118,6 +118,7 @@
   <section class="card">
     <div class="toolbar">
       <button class="primary" id="btnAdd">Add client</button>
+      <button id="btnRefreshAll" title="Check every client in the list for an up-to-date status. Clients with work in progress are skipped.">Refresh all</button>
       <span class="sep"></span>
       <button data-action="Check" title="Is it online, can this console log on, how much space, which Windows">Check</button>
       <button data-action="Scan" title="List the updates it needs. Installs nothing.">Scan</button>
@@ -404,6 +405,7 @@ function updateButtons() {
   const none = selected.size === 0;
   document.querySelectorAll('[data-action]').forEach(b => b.disabled = none);
   $('btnRemove').disabled = none;
+  $('btnRefreshAll').disabled = !state || state.Clients.length === 0;
 }
 
 async function refresh() {
@@ -449,6 +451,9 @@ async function runAction(action, names) {
   refresh();
 }
 document.querySelectorAll('[data-action]').forEach(b => b.onclick = () => runAction(b.dataset.action, [...selected]));
+// Check installs and restarts nothing, so the whole list is checked without
+// asking; the console skips clients that already have work queued or running.
+$('btnRefreshAll').onclick = () => runAction('Check', state.Clients.map(c => c.Name));
 
 $('btnRemove').onclick = async () => {
   const names = [...selected];
