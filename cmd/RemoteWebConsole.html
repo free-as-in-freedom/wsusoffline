@@ -332,7 +332,7 @@ function nowCell(c) {
 function windowsCell(c) {
   const k = c.LastCheck;
   const lines = [];
-  const ver = (k && k.OsVersion) || c.OsVersion;
+  const ver = (k && (k.OsBuild || k.OsVersion)) || c.OsVersion;
   if (k && k.OsCaption) lines.push(`<div>${esc(k.OsCaption)}</div>`);
   if (ver) lines.push(`<div class="small">build ${esc(ver)}</div>`);
   if (k) {
@@ -356,7 +356,12 @@ function lastRunCell(c) {
   if (r.ScanSummary) bits.push(r.ScanSummary.Applicable + ' needed, ' + r.ScanSummary.NotInPayload + ' not downloaded');
   let html = badge(r.Status, tone(r.Status)) + ` <span class="small">${esc(bits.join(' \u00b7 '))}</span>`;
   if (r.Detail) html += `<div class="small">${esc(r.Detail)}</div>`;
-  if (NEEDS_RESTART.includes(r.Status) && c.RestartedAt) {
+  // A rollback since this run makes everything above history, including any
+  // advice to restart, so it replaces the hint.
+  if (c.Changed) {
+    html += `<div class="hint warn"><b>Out of date:</b> this machine changed ${esc(ago(c.Changed.At))} ` +
+            `(${esc(c.Changed.Reasons.join('; '))}). Scan it again.</div>`;
+  } else if (NEEDS_RESTART.includes(r.Status) && c.RestartedAt) {
     html += `<div class="hint ok">Restarted ${esc(ago(c.RestartedAt))}. Run Install again once it is back.</div>`;
   } else {
     html += hint(r.Status);
@@ -531,7 +536,7 @@ async function renderDetail(force) {
   html += '<h3>Last check</h3>';
   html += k ? `<dl class="kv">
       <dt>Result</dt><dd>${badge(k.Status, tone(k.Status))} ${esc(when(k.At))}</dd>
-      <dt>Windows</dt><dd>${esc(k.OsCaption || '-')} ${k.OsVersion ? '(' + esc(k.OsVersion) + ')' : ''}</dd>
+      <dt>Windows</dt><dd>${esc(k.OsCaption || '-')} ${k.OsBuild || k.OsVersion ? '(build ' + esc(k.OsBuild || k.OsVersion) + ')' : ''}</dd>
       <dt>Free space</dt><dd>${k.FreeGB != null ? esc(k.FreeGB) + ' GB' : '-'}</dd>
       <dt>Last boot</dt><dd>${k.LastBoot ? esc(when(k.LastBoot)) : '-'}</dd>
       ${k.Note ? `<dt>Note</dt><dd>${esc(k.Note)}</dd>` : ''}

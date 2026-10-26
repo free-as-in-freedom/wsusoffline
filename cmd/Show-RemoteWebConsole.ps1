@@ -167,8 +167,11 @@ function Read-JsonArray {
 }
 
 function New-ClientRecord {
+    # Baseline is the newest state of the machine known since its last run, and
+    # Changed records a Check that found it had gone back from there - see
+    # Update-ClientBaseline.
     param([string] $Name, [string] $Note, [string] $UserName, [string] $Password,
-          $Added = (Get-Date).ToString('o'), $LastCheck = $null)
+          $Added = (Get-Date).ToString('o'), $LastCheck = $null, $Baseline = $null, $Changed = $null)
     return [pscustomobject]@{
         Name      = $Name
         Note      = $Note
@@ -176,6 +179,8 @@ function New-ClientRecord {
         Password  = $Password
         Added     = $Added
         LastCheck = $LastCheck
+        Baseline  = $Baseline
+        Changed   = $Changed
     }
 }
 
@@ -183,7 +188,73 @@ $script:Clients = New-Object System.Collections.Generic.List[object]
 foreach ($c in (Read-JsonArray $clientsFile)) {
     if (-not $c.Name) { continue }
     $script:Clients.Add((New-ClientRecord -Name $c.Name -Note $c.Note -UserName $c.UserName `
-                            -Password $c.Password -Added $c.Added -LastCheck $c.LastCheck))
+                            -Password $c.Password -Added $c.Added -LastCheck $c.LastCheck `
+                            -Baseline $c.Baseline -Changed $c.Changed))
+}
+
+function ConvertTo-BuildVersion {
+    # '26100.4061' or '26100' as something that compares numerically.
+    param([string] $Build)
+    $parts = @($Build -split '\.' | Where-Object { $_ -match '^\d+$' })
+    if (-not $parts) { return $null }
+    if ($parts.Count -eq 1) { $parts += '0' }
+    return [version] ($parts[0..1] -join '.')
+}
+
+function Update-ClientBaseline {
+    <#
+        Compares what a Check or a run just read with the client's Baseline and
+        moves the Baseline on. Returns the reasons the machine looks rolled back
+        - a snapshot reverted, a backup restored, updates taken off - or none.
+
+        -Run marks a finished Scan or Install: the Baseline starts again from
+        what that run saw, and any earlier rollback is answered by it. A Check
+        compares first:
+
+          - a last boot more than two minutes before the Baseline's: a real
+            restart only ever moves it forward, a reverted snapshot boots at
+            the time it was taken;
+          - a lower build or revision: a cumulative update or a feature
+            upgrade came off;
+          - a shorter wsusofflineupdate.log than an install left: DoUpdate.cmd
+            only appends to it.
+
+        A reading that is missing (WMI blocked) is not compared, and does not
+        wipe the Baseline's value either.
+    #>
+    param($Client, [string] $OsBuild, $LastBoot, $UpdateLogBytes, [switch] $Run)
+
+    $old = $Client.Baseline
+    $reasons = @()
+    if ($old -and -not $Run) {
+        if ($LastBoot -and $old.LastBoot -and
+            ([datetime] $LastBoot) -lt ([datetime] $old.LastBoot).AddMinutes(-2)) {
+            $reasons += ('booted {0:g}, before the {1:g} boot seen earlier' -f ([datetime] $LastBoot), ([datetime] $old.LastBoot))
+        }
+        $new = ConvertTo-BuildVersion $OsBuild
+        $was = ConvertTo-BuildVersion $old.OsBuild
+        if ($new -and $was) {
+            # Compare revisions only when both readings have one.
+            $lower = if ("$OsBuild" -match '\.' -and "$($old.OsBuild)" -match '\.') { $new -lt $was } else { $new.Major -lt $was.Major }
+            if ($lower) { $reasons += "build went back from $($old.OsBuild) to $OsBuild" }
+        }
+        if ($null -ne $UpdateLogBytes -and $null -ne $old.UpdateLogBytes -and
+            [int64] $UpdateLogBytes -lt [int64] $old.UpdateLogBytes) {
+            $reasons += 'its update log is shorter than the last install left it'
+        }
+    }
+
+    $Client.Baseline = [pscustomobject]@{
+        OsBuild        = if ($OsBuild) { $OsBuild } elseif ($old -and -not $reasons) { $old.OsBuild } else { $null }
+        LastBoot       = if ($LastBoot) { ([datetime] $LastBoot).ToString('o') } elseif ($old -and -not $reasons) { $old.LastBoot } else { $null }
+        UpdateLogBytes = if ($null -ne $UpdateLogBytes) { [int64] $UpdateLogBytes } elseif ($old -and -not $reasons) { $old.UpdateLogBytes } else { $null }
+    }
+    if ($Run) {
+        $Client.Changed = $null
+    } elseif ($reasons) {
+        $Client.Changed = [pscustomobject]@{ At = (Get-Date).ToString('o'); Reasons = @($reasons) }
+    }
+    return $reasons
 }
 
 $script:History = New-Object System.Collections.Generic.List[object]
@@ -365,16 +436,29 @@ function Complete-Work {
                     FreeGB     = $res.FreeGB
                     OsCaption  = $res.OsCaption
                     OsVersion  = $res.OsVersion
+                    OsBuild    = $res.OsBuild
                     LastBoot   = $boot
                     Busy       = [bool] $res.Busy
                     Note       = $res.Note
                     Fix        = $res.Fix
                 }
                 $client = Get-Client $Name
-                if ($client) { $client.LastCheck = $check; Save-Clients }
+                $changed = @()
+                if ($client) {
+                    $client.LastCheck = $check
+                    if ($res.AdminShare) {
+                        $changed = @(Update-ClientBaseline -Client $client -OsBuild $res.OsBuild `
+                                         -LastBoot $res.LastBootUpTime -UpdateLogBytes $res.UpdateLogBytes)
+                    }
+                    Save-Clients
+                }
                 $entry.Status = $status
                 $entry.Detail = if ($res.Note) { $res.Note } elseif ($res.Busy) { "Task $($res.BusyTask) is running." }
                                 elseif ($res.WmiOpened) { 'Enabled the WMI firewall rules on the client.' } else { $null }
+                if ($changed) {
+                    $entry.Detail = (@("Changed since its last run: $($changed -join '; '). Scan it again.", $entry.Detail) |
+                                     Where-Object { $_ }) -join ' '
+                }
                 if ($res.Note -and $res.Fix) { $entry.Fix = $res.Fix }
             } else {
                 $entry.Status = 'Failed'; $entry.Detail = $why
@@ -400,6 +484,15 @@ function Complete-Work {
                 $entry.Detail   = $res.Detail
                 if ($res.WmiOpened) {
                     $entry.Detail = (@('Enabled the WMI firewall rules on the client.', $res.Detail) | Where-Object { $_ }) -join ' '
+                }
+                # Only a run that got as far as the task on the client says
+                # anything about its state; one that never connected must not
+                # clear a rollback a Check found.
+                $client = Get-Client $Name
+                if ($client -and $res.Log) {
+                    $null = Update-ClientBaseline -Client $client -OsBuild $res.OsBuild `
+                                -LastBoot $res.LastBootUpTime -UpdateLogBytes $res.UpdateLogBytes -Run
+                    Save-Clients
                 }
                 $entry.LogFile  = Copy-ToProfileLog -Path $res.Log -Name $Name -Kind $Op.Kind
                 if ($entry.LogFile) {
@@ -506,6 +599,7 @@ function Get-State {
             Live        = Read-LiveStatus $c.Name
             LastRun     = Get-HistorySummary $lastRun
             RestartedAt = if ($restart) { $restart.Finished } else { $null }
+            Changed     = $c.Changed
             Last        = Get-HistorySummary ($mine | Select-Object -Last 1)
             OsVersion   = ($mine | Where-Object { $_.OsVersion } | Select-Object -Last 1).OsVersion
         }

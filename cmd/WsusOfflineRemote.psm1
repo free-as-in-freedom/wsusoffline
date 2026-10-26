@@ -355,8 +355,13 @@ function Test-WouTarget {
         them off wrongly. ICMP is only consulted to tell "switched off" apart
         from "up, but the admin share is unavailable".
 
-        WMI/DCOM is often blocked where SMB works, so FreeGB, OsCaption and
-        LastBootUpTime are advisory: they come back $null rather than failing
+        OsBuild (build and revision, e.g. 26100.4061), LastBootUpTime and
+        UpdateLogBytes (the size of %SystemRoot%\wsusofflineupdate.log) are
+        what a front end compares against an earlier reading to notice a machine
+        rolled back to a snapshot or restored since its last run.
+
+        WMI/DCOM is often blocked where SMB works, so FreeGB, OsCaption, OsBuild
+        and LastBootUpTime are advisory: they come back $null rather than failing
         the host. When the target's firewall is what blocks WMI, its WMI rules
         are enabled through a one-off SYSTEM task and the reading is retried;
         WmiOpened says that happened. If WMI still cannot be read, Note says
@@ -391,7 +396,9 @@ function Test-WouTarget {
         FreeGB         = $null
         OsCaption      = $null
         OsVersion      = $null
+        OsBuild        = $null
         LastBootUpTime = $null
+        UpdateLogBytes = $null
         Busy           = $false
         BusyTask       = $null
         Note           = $null
@@ -469,12 +476,11 @@ function Test-WouTarget {
                             -Filter "DeviceID='$qualifier'" -ErrorAction Stop
                 if ($disk) { $info.FreeGB = [Math]::Round($disk.FreeSpace / 1GB, 1) }
 
-                $os = Get-CimInstance -CimSession $cim -ClassName Win32_OperatingSystem -ErrorAction Stop
-                if ($os) {
-                    $info.OsCaption      = ($os.Caption -replace '^Microsoft\s+', '').Trim()
-                    $info.OsVersion      = $os.Version
-                    $info.LastBootUpTime = $os.LastBootUpTime
-                }
+                $os = Read-WouMachineState -CimSession $cim
+                $info.OsCaption      = $os.OsCaption
+                $info.OsVersion      = $os.OsVersion
+                $info.OsBuild        = $os.OsBuild
+                $info.LastBootUpTime = $os.LastBootUpTime
             } catch {
                 $advice = Get-WouWmiAdvice -ComputerName $ComputerName -Exception $_.Exception
                 $info.Note = $advice.Note
@@ -483,6 +489,14 @@ function Test-WouTarget {
                 Remove-CimSession -CimSession $cim -ErrorAction SilentlyContinue
             }
         }
+
+        # DoUpdate.cmd only ever appends to this log, so one that is shorter
+        # than an install left it has been rolled back with the machine. Read
+        # over the admin share already open, so it does not depend on WMI.
+        try {
+            $updateLog = Get-Item -LiteralPath "\\$ComputerName\ADMIN`$\wsusofflineupdate.log" -ErrorAction Stop
+            $info.UpdateLogBytes = $updateLog.Length
+        } catch { }
 
         # Two operators, or an earlier run, may still be working here. This sits
         # in its own try/catch because it must not be able to reach $info.Note:
@@ -885,6 +899,35 @@ function Get-WouWmiAdvice {
             return @{ Note = "Connected, but WMI is unavailable ($why), so free space and OS could not be read."
                       Fix  = "$firewall Also check that the Windows Management Instrumentation service (winmgmt) is running there." }
         }
+    }
+}
+
+function Read-WouMachineState {
+    # Private. What a front end needs to tell that a machine has changed under
+    # its last run - rolled back to a snapshot, restored, or had updates taken
+    # off: the full build with its revision, which drops when a cumulative
+    # update comes off, and the last boot, which goes backwards when a snapshot
+    # is reverted. Win32_OperatingSystem has no revision, so UBR is read from
+    # the registry through StdRegProv, over the same session. Throws if the OS
+    # cannot be read; a missing revision only leaves OsBuild without one.
+    param($CimSession)
+
+    $os = Get-CimInstance -CimSession $CimSession -ClassName Win32_OperatingSystem -ErrorAction Stop
+    $build = "$($os.BuildNumber)"
+    try {
+        $ubr = Invoke-CimMethod -CimSession $CimSession -Namespace root/default -ClassName StdRegProv `
+                   -MethodName GetDWORDValue -ErrorAction Stop -Arguments @{
+                       hDefKey     = [uint32] 2147483650   # HKEY_LOCAL_MACHINE
+                       sSubKeyName = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+                       sValueName  = 'UBR' }
+        if ($ubr.ReturnValue -eq 0) { $build += ".$($ubr.uValue)" }
+    } catch { }
+
+    return [pscustomobject]@{
+        OsCaption      = ($os.Caption -replace '^Microsoft\s+', '').Trim()
+        OsVersion      = $os.Version
+        OsBuild        = $build
+        LastBootUpTime = $os.LastBootUpTime
     }
 }
 
@@ -1402,6 +1445,9 @@ function Invoke-HostRun {
         Scan         = $null
         Detail       = $null
         WmiOpened    = $false
+        OsBuild        = $null
+        LastBootUpTime = $null
+        UpdateLogBytes = $null
     }
 
     # Start-Job serialisation can hand back a PSCredential as a plain object.
@@ -1499,6 +1545,14 @@ function Invoke-HostRun {
                 $cim = $wmi.Session
                 if ($null -eq $cim) { throw 'no CIM session' }
                 try {
+                    # What the machine was when this run started, for spotting a
+                    # later rollback. Its own try: losing it must not lose the
+                    # free-space check.
+                    try {
+                        $machine = Read-WouMachineState -CimSession $cim
+                        $result.OsBuild        = $machine.OsBuild
+                        $result.LastBootUpTime = $machine.LastBootUpTime
+                    } catch { }
                     $disk = Get-CimInstance -CimSession $cim -ClassName Win32_LogicalDisk `
                                 -Filter "DeviceID='$qualifier'" -ErrorAction Stop
                 } finally {
@@ -1711,6 +1765,9 @@ function Invoke-HostRun {
                 $lines = @(Get-Content -LiteralPath $uncUpdateLog | Select-Object -Skip $preLines)
                 Set-Content -LiteralPath $dest -Value $lines
                 $result.Log = $dest
+                # Test-WouTarget's UpdateLogBytes shrinking below this later
+                # means the machine was rolled back past this install.
+                $result.UpdateLogBytes = (Get-Item -LiteralPath $uncUpdateLog).Length
 
                 # DoUpdate.cmd sets ERROR_OCCURRED on failure but never reads it,
                 # so it exits 0 even when an install failed. The log is the only
