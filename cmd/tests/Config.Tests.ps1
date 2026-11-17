@@ -66,7 +66,15 @@ Check 'job returned a result'  $true ($null -ne $res)
 Check 'job result status'      'Unreachable' $res.Status
 Check 'job result mode'        'Scan' $res.Mode
 Check 'job result duration'    $true ($null -ne $res.Duration)
-Check 'job left no log dir entries' 0 @(Get-ChildItem (Join-Path $sandbox 'log') -Force).Count
+# Every run, refused ones included, records its outcome in log\live for the
+# progress page and the web console. That file is expected; nothing else is -
+# an unreachable host has no log to collect.
+Check 'job left no log dir entries' 0 @(Get-ChildItem (Join-Path $sandbox 'log') -Force |
+    Where-Object { $_.Name -ne 'live' }).Count
+$liveFile = Join-Path $sandbox 'log\live\wou-no-such-host-31aug.json'
+$liveDoc  = if (Test-Path -LiteralPath $liveFile) { Get-Content -LiteralPath $liveFile -Raw | ConvertFrom-Json }
+Check 'job live status phase'  'Done'        $liveDoc.Phase
+Check 'job live status status' 'Unreachable' $liveDoc.Status
 
 # The config the front ends display must match what the worker actually uses.
 $cfg = Get-WouRemoteConfig
