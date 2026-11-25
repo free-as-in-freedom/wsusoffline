@@ -102,6 +102,15 @@ Dim Const $usb_token_cleanup            = "cleanup"
 ; own cmd folder, so a relative target means two different directories in one
 ; run. An absolute path means the same place no matter who is asking.
 Dim Const $usb_default_path             = @ScriptDir & "\..\wsus-updates"
+; Split archives: the whole release tree, downloads included, packed into zip
+; archives of at most a given size, one per disc. 24000 MB (of 1,000,000
+; bytes) fits a 25 GB Blu-ray with room left for the disc's file system.
+Dim Const $ini_section_split            = "Split Archives"
+Dim Const $split_token_enabled          = "split"
+Dim Const $split_token_maxsize          = "maxsizemb"
+Dim Const $split_token_path             = "path"
+Dim Const $split_default_maxsize        = "24000"
+Dim Const $split_default_path           = @ScriptDir & "\..\wsus-discs"
 Dim Const $opts_token_excludesp         = "excludesp"
 Dim Const $opts_token_includedotnet     = "includedotnet"
 Dim Const $opts_token_allowdotnet       = "allowdotnet"
@@ -134,6 +143,7 @@ Dim Const $path_rel_clientini           = "\client\UpdateInstaller.ini"
 Dim Const $path_rel_win_glb             = "\client\win\glb"
 
 Dim $maindlg, $inifilename, $tabitemfocused, $dotnet, $seconly, $wddefs, $verifydownloads, $cdiso, $buildlbl
+Dim $splitarch, $splitsize, $splitpath, $splitfsf
 Dim $usbcopy, $usbpath, $usbfsf, $usbclean, $imageonly, $scripting, $shutdown, $btn_start, $btn_proxy, $btn_wsus, $btn_exit, $proxy, $proxypwd, $wsus, $gergui, $dummy, $i
 Dim $o2k16_glb                          ; Office 2016 (global)
 Dim $win10_ver_inifilename              ; Windows 10 ini file name
@@ -435,6 +445,10 @@ Func DisableGUI()
   GUICtrlSetState($usbpath, $GUI_DISABLE)
   GUICtrlSetState($usbfsf, $GUI_DISABLE)
   GUICtrlSetState($usbclean, $GUI_DISABLE)
+  GUICtrlSetState($splitarch, $GUI_DISABLE)
+  GUICtrlSetState($splitsize, $GUI_DISABLE)
+  GUICtrlSetState($splitpath, $GUI_DISABLE)
+  GUICtrlSetState($splitfsf, $GUI_DISABLE)
 
   GUICtrlSetState($btn_start, $GUI_DISABLE)
   GUICtrlSetState($imageonly, $GUI_DISABLE)
@@ -464,6 +478,8 @@ Func EnableGUI()
       GUICtrlSetState($usbclean, $GUI_ENABLE)
     EndIf
   EndIf
+  GUICtrlSetState($splitarch, $GUI_ENABLE)
+  SwitchSplitControls()
   GUICtrlSetState($btn_start, $GUI_ENABLE)
   GUICtrlSetState($scripting, $GUI_ENABLE)
   If IniRead($inifilename, $ini_section_misc, $misc_token_skipdownload, $disabled) = $disabled Then
@@ -843,6 +859,86 @@ Dim $result
   Return $result
 EndFunc
 
+Func SwitchSplitControls()
+  If IsCheckBoxChecked($splitarch) Then
+    GUICtrlSetState($splitsize, $GUI_ENABLE)
+    GUICtrlSetState($splitpath, $GUI_ENABLE)
+    GUICtrlSetState($splitfsf, $GUI_ENABLE)
+  Else
+    GUICtrlSetState($splitsize, $GUI_DISABLE)
+    GUICtrlSetState($splitpath, $GUI_DISABLE)
+    GUICtrlSetState($splitfsf, $GUI_DISABLE)
+  EndIf
+  Return 0
+EndFunc
+
+; 'Only prepare ISO / USB' skips the downloads, so it only makes sense when
+; there is something to prepare from what is already there.
+Func AnyImageTargetChecked()
+  Return (IsCheckBoxChecked($cdiso) OR IsCheckBoxChecked($usbcopy) OR IsCheckBoxChecked($splitarch))
+EndFunc
+
+Func SplitSizeValid($strsize)
+  Return (StringIsDigit($strsize) AND (Number($strsize) >= 100))
+EndFunc
+
+; Runs once, after every selected product has been downloaded, since it packs
+; the whole release tree rather than one product's share of it.
+Func RunSplitArchiveScript($strpath, $strsize)
+Dim $result, $switches
+
+  If IsCheckBoxChecked($scripting) Then
+    If ($runany) Then
+      $result = FileOpen(@ScriptDir & "\cmd\custom\" & $runAllFile, 1)
+    Else
+      $result = FileOpen(@ScriptDir & "\cmd\custom\" & $runAllFile, 2)
+    EndIf
+    If $result = -1 Then
+      If $gergui Then
+        MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Fehler", "Fehler beim Oeffnen der Datei " & @ScriptDir & "\cmd\custom\" & $runAllFile)
+      Else
+        MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Error", "Error opening file " & @ScriptDir & "\cmd\custom\" & $runAllFile)
+      EndIf
+      Return $result
+    EndIf
+    FileWriteLine($result, "@pushd ..")
+    FileWriteLine($result, "call .\CreateSplitArchives.cmd """ & $strpath & """ " & $strsize)
+    FileWriteLine($result, "@popd")
+    FileClose($result)
+    $runany = True
+    Return 0
+  EndIf
+
+  $switches = " /exitonerror"
+  If $gergui Then
+    WinSetTitle($maindlg, $maindlg, $caption & " - Erstelle Archive zu je " & $strsize & " MB...")
+  Else
+    WinSetTitle($maindlg, $maindlg, $caption & " - Creating archives of " & $strsize & " MB each...")
+  EndIf
+  DisableGUI()
+  If IniRead($inifilename, $ini_section_misc, $misc_token_minimize, $disabled) = $enabled Then
+    $result = RunWait(@ComSpec & " /D /C CreateSplitArchives.cmd """ & $strpath & """ " & $strsize & $switches, @ScriptDir & "\cmd", @SW_SHOWMINNOACTIVE)
+  Else
+    $result = RunWait(@ComSpec & " /D /C CreateSplitArchives.cmd """ & $strpath & """ " & $strsize & $switches, @ScriptDir & "\cmd", @SW_SHOW)
+  EndIf
+  If $result = 0 Then
+    $result = @error
+  EndIf
+  If $result = 0 Then
+    $runany = True
+  Else
+    WinSetState($maindlg, $maindlg, @SW_RESTORE)
+    If $gergui Then
+      MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Fehler", "Fehler beim Erstellen der Archive in """ & $strpath & """.")
+    Else
+      MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Error", "Error creating the split archives in """ & $strpath & """.")
+    EndIf
+  EndIf
+  WinSetTitle($maindlg, $maindlg, $title)
+  EnableGUI()
+  Return $result
+EndFunc
+
 Func SaveWin10Settings()
   For $i = 0 To $win10_ver_arr[0] - 1
     If ( ($win10_dsp_arr[$i+1] <> "") OR ($win10_dsp_x64_arr[$i+1] <> "") ) Then
@@ -871,6 +967,9 @@ Func SaveSettings()
   IniWrite($inifilename, $ini_section_usb, $usb_token_copy, CheckBoxStateToString($usbcopy))
   IniWrite($inifilename, $ini_section_usb, $usb_token_path, GUICtrlRead($usbpath))
   IniWrite($inifilename, $ini_section_usb, $usb_token_cleanup, CheckBoxStateToString($usbclean))
+  IniWrite($inifilename, $ini_section_split, $split_token_enabled, CheckBoxStateToString($splitarch))
+  IniWrite($inifilename, $ini_section_split, $split_token_maxsize, GUICtrlRead($splitsize))
+  IniWrite($inifilename, $ini_section_split, $split_token_path, GUICtrlRead($splitpath))
 
 ;  Miscellaneous
   IniWrite($inifilename, $ini_section_opts, $opts_token_verify, CheckBoxStateToString($verifydownloads))
@@ -899,7 +998,7 @@ Func CalcGUISize()
   If ($reg_val = "") Then
     $reg_val = $default_logpixels
   EndIf
-  $dlgheight = 380 * $reg_val / $default_logpixels
+  $dlgheight = 420 * $reg_val / $default_logpixels
   If $gergui Then
     $txtwidth = 90 * $reg_val / $default_logpixels
   Else
@@ -1217,6 +1316,46 @@ Else
   GUICtrlSetState($usbclean, $GUI_DISABLE)
 EndIf
 
+;  Split archives group
+$txtxpos = $txtxoffset
+$txtypos = $txtypos + 2.5 * $txtyoffset
+If $gergui Then
+  GUICtrlCreateGroup("Archive fuer mehrere DVDs / Blu-rays", $txtxpos, $txtypos, $groupwidth + 2 * $txtxoffset,  $groupheight_glb)
+Else
+  GUICtrlCreateGroup("Archives for several DVDs / Blu-rays", $txtxpos, $txtypos, $groupwidth + 2 * $txtxoffset,  $groupheight_glb)
+EndIf
+
+;  Split checkbox
+$txtypos = $txtypos + 1.5 * $txtyoffset
+$txtxpos = 2 * $txtxoffset
+If $gergui Then
+  $splitarch = GUICtrlCreateCheckbox("Release mit Updates in Zip-Archive teilen, max.", $txtxpos, $txtypos, $groupwidth / 2, $txtheight)
+Else
+  $splitarch = GUICtrlCreateCheckbox("Split release with updates into zip archives of max.", $txtxpos, $txtypos, $groupwidth / 2, $txtheight)
+EndIf
+If IniRead($inifilename, $ini_section_split, $split_token_enabled, $disabled) = $enabled Then
+  GUICtrlSetState(-1, $GUI_CHECKED)
+Else
+  GUICtrlSetState(-1, $GUI_UNCHECKED)
+EndIf
+;  Split size (MB)
+$txtxpos = $txtxpos + $groupwidth / 2
+$splitsize = GUICtrlCreateInput(IniRead($inifilename, $ini_section_split, $split_token_maxsize, $split_default_maxsize), $txtxpos, $txtypos - 2, $txtwidth * 3 / 4, $txtheight, BitOR($ES_LEFT, $ES_AUTOHSCROLL, $ES_NUMBER))
+GUICtrlSetTip(-1, "24000 = 25 GB Blu-ray, 46000 = 50 GB Blu-ray, 4400 = DVD, 8000 = DVD DL")
+$txtxpos = $txtxpos + $txtwidth * 3 / 4 + $txtxoffset / 2
+If $gergui Then
+  GUICtrlCreateLabel("MB, nach:", $txtxpos, $txtypos, $txtwidth * 3 / 4, $txtheight)
+Else
+  GUICtrlCreateLabel("MB, into:", $txtxpos, $txtypos, $txtwidth * 3 / 4, $txtheight)
+EndIf
+;  Split target
+$txtxpos = $txtxpos + $txtwidth * 3 / 4
+$splitpath = GUICtrlCreateInput(IniRead($inifilename, $ini_section_split, $split_token_path, $split_default_path), $txtxpos, $txtypos - 2, $groupwidth + 2 * $txtxoffset - $txtxpos - $txtheight, $txtheight)
+;  Split FSF button - FileSelectFolder
+$txtxpos = $groupwidth + 2 * $txtxoffset - $txtheight
+$splitfsf = GUICtrlCreateButton("...", $txtxpos, $txtypos - 2, $txtheight, $txtheight)
+SwitchSplitControls()
+
 ;  Start button
 $txtxpos = $txtxoffset
 $txtypos = $txtypos + 1.5 * $txtyoffset + $txtheight
@@ -1233,7 +1372,7 @@ EndIf
 If IniRead($inifilename, $ini_section_misc, $misc_token_skipdownload, $disabled) = $enabled Then
   GUICtrlSetState(-1, $GUI_DISABLE)
 EndIf
-If NOT (IsCheckBoxChecked($cdiso) OR IsCheckBoxChecked($usbcopy)) Then
+If NOT AnyImageTargetChecked() Then
   GUICtrlSetState(-1, $GUI_DISABLE)
 EndIf
 
@@ -1346,7 +1485,7 @@ While 1
       ExitLoop
 
     Case $cdiso             ; CD ISO image button pressed
-      If (IsCheckBoxChecked($cdiso) OR IsCheckBoxChecked($usbcopy)) Then
+      If AnyImageTargetChecked() Then
         GUICtrlSetState($imageonly, $GUI_ENABLE)
       Else
         GUICtrlSetState($imageonly, $GUI_UNCHECKED + $GUI_DISABLE)
@@ -1367,7 +1506,7 @@ While 1
         GUICtrlSetState($usbfsf, $GUI_DISABLE)
         GUICtrlSetState($usbclean, $GUI_DISABLE)
       EndIf
-      If (IsCheckBoxChecked($cdiso) OR IsCheckBoxChecked($usbcopy)) Then
+      If AnyImageTargetChecked() Then
         GUICtrlSetState($imageonly, $GUI_ENABLE)
       Else
         GUICtrlSetState($imageonly, $GUI_UNCHECKED + $GUI_DISABLE)
@@ -1376,6 +1515,31 @@ While 1
           GUICtrlSetState($seconly, $GUI_ENABLE)
           GUICtrlSetState($shutdown, $GUI_ENABLE)
         EndIf
+      EndIf
+
+    Case $splitarch         ; Split archives check box toggled
+      SwitchSplitControls()
+      If AnyImageTargetChecked() Then
+        If IniRead($inifilename, $ini_section_misc, $misc_token_skipdownload, $disabled) = $disabled Then
+          GUICtrlSetState($imageonly, $GUI_ENABLE)
+        EndIf
+      Else
+        GUICtrlSetState($imageonly, $GUI_UNCHECKED + $GUI_DISABLE)
+        If IniRead($inifilename, $ini_section_misc, $misc_token_skipdownload, $disabled) = $disabled Then
+          GUICtrlSetState($verifydownloads, $GUI_ENABLE)
+          GUICtrlSetState($seconly, $GUI_ENABLE)
+          GUICtrlSetState($shutdown, $GUI_ENABLE)
+        EndIf
+      EndIf
+
+    Case $splitfsf          ; Split target FSF button pressed
+      If $gergui Then
+        $dummy = FileSelectFolder("Waehlen Sie das Zielverzeichnis fuer die Archive:", "", 1, GUICtrlRead($splitpath))
+      Else
+        $dummy = FileSelectFolder("Choose target directory for the archives:", "", 1, GUICtrlRead($splitpath))
+      EndIf
+      If FileExists($dummy) Then
+        GUICtrlSetData($splitpath, $dummy)
       EndIf
 
     Case $usbfsf            ; FSF button pressed
@@ -1469,6 +1633,26 @@ While 1
 
     Case $btn_start         ; Start button pressed
       SaveWin10Settings()
+      If IsCheckBoxChecked($splitarch) Then
+        If NOT SplitSizeValid(GUICtrlRead($splitsize)) Then
+          If $gergui Then
+            MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Fehler", "Bitte geben Sie die maximale Archivgroesse als ganze Zahl in MB ein (mindestens 100)." _
+                             & @LF & "24000 passt auf eine 25-GB-Blu-ray, 4400 auf eine DVD.")
+          Else
+            MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Error", "Please enter the maximum archive size as a whole number of MB (at least 100)." _
+                             & @LF & "24000 fits a 25 GB Blu-ray, 4400 a DVD.")
+          EndIf
+          ContinueLoop
+        EndIf
+        If StringStripWS(GUICtrlRead($splitpath), 3) = "" Then
+          If $gergui Then
+            MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Fehler", "Bitte geben Sie ein Zielverzeichnis fuer die Archive an.")
+          Else
+            MsgBox(BitOr($MB_TASKMODAL, $MB_ICONERROR, $MB_OK), "Error", "Please enter a target directory for the archives.")
+          EndIf
+          ContinueLoop
+        EndIf
+      EndIf
       $runany = False
       If NOT IsCheckBoxChecked($imageonly) Then
         If ( (StringInStr($proxy, ":@") > 0) AND ($proxypwd = "") ) Then
@@ -1521,6 +1705,13 @@ While 1
 ;  Global (Office 2016)
       If IsCheckBoxChecked($o2k16_glb) Then
         If RunScripts("o2k16 glb", IsCheckBoxChecked($imageonly), DetermineDownloadSwitches($dotnet, $seconly, $wddefs, $verifydownloads, AuthProxy($proxy, $proxypwd), $wsus), IsCheckBoxChecked($cdiso), DetermineISOSwitches($dotnet, $wddefs, $usbclean), IsCheckBoxChecked($usbcopy), GUICtrlRead($usbpath)) <> 0 Then
+          ContinueLoop
+        EndIf
+      EndIf
+
+;  Split the whole tree into archives, once every product is in it
+      If IsCheckBoxChecked($splitarch) Then
+        If RunSplitArchiveScript(StringStripWS(GUICtrlRead($splitpath), 3), GUICtrlRead($splitsize)) <> 0 Then
           ContinueLoop
         EndIf
       EndIf
